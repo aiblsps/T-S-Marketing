@@ -1,0 +1,257 @@
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
+
+export interface ParsedPdfAccount {
+  slNo: number;
+  accountNo: string;
+  accountName: string;
+  mobileNo: string;
+  openDate: string;
+  status: string;
+  productName: string;
+}
+
+export interface PdfParseResult {
+  accounts: ParsedPdfAccount[];
+  pageCount: number;
+  products: string[];
+  pdfInternalDuplicates: number;
+}
+
+interface TextItemPos {
+  x: number;
+  y: number;
+  str: string;
+}
+
+interface ColumnBounds {
+  slMaxX: number;
+  accMinX: number;
+  accMaxX: number;
+  nameMinX: number;
+  mobileMinX: number;
+  mobileMaxX: number;
+  dateMinX: number;
+  dateMaxX: number;
+  statusMinX: number;
+}
+
+const DEFAULT_COLUMNS: ColumnBounds = {
+  slMaxX: 55,
+  accMinX: 50,
+  accMaxX: 130,
+  nameMinX: 120,
+  mobileMinX: 295,
+  mobileMaxX: 375,
+  dateMinX: 355,
+  dateMaxX: 455,
+  statusMinX: 520,
+};
+
+function groupIntoRows(items: TextItemPos[], tolerance = 5): TextItemPos[][] {
+  const sorted = [...items].sort((a, b) => b.y - a.y || a.x - b.x);
+  const rows: { y: number; items: TextItemPos[] }[] = [];
+
+  for (const item of sorted) {
+    const existing = rows.find((r) => Math.abs(r.y - item.y) <= tolerance);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      rows.push({ y: item.y, items: [item] });
+    }
+  }
+
+  return rows.map((r) => r.items.sort((a, b) => a.x - b.x));
+}
+
+function detectColumnsFromHeader(row: TextItemPos[]): ColumnBounds | null {
+  const accHdr = row.find((i) => /account\s*no/i.test(i.str));
+  const nameHdr = row.find((i) => /account\s*name/i.test(i.str));
+  const mobileHdr = row.find((i) => /mobile/i.test(i.str));
+  const dateHdr = row.find((i) => /open\s*date/i.test(i.str));
+  const balanceHdr = row.find((i) => /balance|amount|principal/i.test(i.str));
+  const statusHdr = row.find((i) => /status/i.test(i.str));
+
+  if (!accHdr || !nameHdr) return null;
+
+  return {
+    slMaxX: Math.max(40, accHdr.x - 10),
+    accMinX: Math.max(35, accHdr.x - 20),
+    accMaxX: nameHdr.x - 5,
+    nameMinX: accHdr.x + 50,
+    mobileMinX: mobileHdr ? mobileHdr.x - 20 : DEFAULT_COLUMNS.mobileMinX,
+    mobileMaxX: dateHdr ? dateHdr.x - 5 : DEFAULT_COLUMNS.mobileMaxX,
+    dateMinX: dateHdr ? dateHdr.x - 25 : DEFAULT_COLUMNS.dateMinX,
+    dateMaxX: balanceHdr ? balanceHdr.x - 5 : DEFAULT_COLUMNS.dateMaxX,
+    statusMinX: statusHdr ? statusHdr.x - 25 : DEFAULT_COLUMNS.statusMinX,
+  };
+}
+
+export async function parseAccountOpeningPdf(
+  file: File,
+  onProgress?: (currentPage: number, totalPages: number) => void
+): Promise<PdfParseResult> {
+  const arrayBuffer = await file.arrayBuffer();
+  const data = new Uint8Array(arrayBuffer);
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
+
+  let currentProduct = '';
+  let columns: ColumnBounds = { ...DEFAULT_COLUMNS };
+  const accounts: ParsedPdfAccount[] = [];
+  const productSet = new Set<string>();
+  const productSerialCounter = new Map<string, number>();
+  const seenInPdf = new Set<string>();
+  let pdfInternalDuplicates = 0;
+
+  for (let p = 1; p <= pdf.numPages; p++) {
+    onProgress?.(p, pdf.numPages);
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent();
+
+    const textItems: TextItemPos[] = [];
+    for (const raw of content.items) {
+      if ('str' in raw && raw.str && raw.str.trim().length > 0 && 'transform' in raw) {
+        textItems.push({
+          x: raw.transform[4],
+          y: raw.transform[5],
+          str: raw.str.trim(),
+        });
+      }
+    }
+
+    const rows = groupIntoRows(textItems, 5);
+
+    for (const row of rows) {
+      const fullText = row.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
+
+      // Track Product Name across pages (serial counter persists per product across pages)
+      const prodMatch = fullText.match(/^Product\s*Name\s*:\s*(.+)$/i);
+      if (prodMatch && prodMatch[1]) {
+        currentProduct = prodMatch[1].trim();
+        productSet.add(currentProduct);
+        continue;
+      }
+
+      // Skip totals, footers, page markers
+      if (
+        /Product Total|Outlet Total|Agent Total|Grand Total|Prepared by|Developed by|Page \d+ of/i.test(
+          fullText
+        )
+      ) {
+        continue;
+      }
+
+      // Detect column header row dynamically if present
+      if (/SL\s*No/i.test(fullText) && /Account\s*No/i.test(fullText)) {
+        const detected = detectColumnsFromHeader(row);
+        if (detected) columns = detected;
+        continue;
+      }
+
+      // Locate Account No. (10-20 digits)
+      const accItem =
+        row.find(
+          (i) => i.x >= columns.accMinX && i.x < columns.accMaxX && /^\d{10,20}$/.test(i.str)
+        ) || row.find((i) => i.x >= 40 && i.x < 180 && /^\d{10,20}$/.test(i.str));
+
+      if (!accItem) continue;
+
+      const slItem = row.find((i) => i.x < Math.min(columns.slMaxX, accItem.x) && /^\d{1,6}$/.test(i.str));
+
+      const mobileItem =
+        row.find(
+          (i) =>
+            i.x >= columns.mobileMinX &&
+            i.x < columns.mobileMaxX &&
+            /^0?\d{7,14}$/.test(i.str.replace(/[-\s]/g, ''))
+        ) || row.find((i) => i.x > accItem.x && /^01\d{9}$/.test(i.str.replace(/[-\s]/g, '')));
+
+      const dateItem =
+        row.find(
+          (i) =>
+            i.x >= columns.dateMinX &&
+            i.x < columns.dateMaxX &&
+            /^\d{2}[/-]\d{2}[/-]\d{4}$/.test(i.str)
+        ) || row.find((i) => /^\d{2}[/-]\d{2}[/-]\d{4}$/.test(i.str));
+
+      const statusItem =
+        row.find(
+          (i) =>
+            i.x >= columns.statusMinX &&
+            /^[A-Z][A-Z\s_-]*$/i.test(i.str)
+        ) ||
+        row.find((i) =>
+          /^(ACTIVATED|ACTIVE|DORMANT|CLOSED|MATURED|INACTIVE|LOCKED|FREEZE|FROZEN)$/i.test(i.str)
+        );
+
+      const nameUpperBound = mobileItem
+        ? mobileItem.x - 1
+        : dateItem
+        ? dateItem.x - 1
+        : DEFAULT_COLUMNS.mobileMinX + 10;
+
+      const nameItems = row.filter(
+        (i) =>
+          i !== slItem &&
+          i !== accItem &&
+          i !== mobileItem &&
+          i !== dateItem &&
+          i !== statusItem &&
+          i.x > accItem.x &&
+          i.x < nameUpperBound
+      );
+
+      const accountName = nameItems.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
+      const accountNo = accItem.str.trim();
+
+      if (seenInPdf.has(accountNo)) {
+        pdfInternalDuplicates++;
+        continue;
+      }
+      seenInPdf.add(accountNo);
+
+      const productName = currentProduct || 'UNKNOWN PRODUCT';
+      if (productName) productSet.add(productName);
+
+      // Assign per-product serial starting at 1 (never uses PDF global SL No.)
+      const productKey = productName.trim().toUpperCase();
+      const nextSerial = (productSerialCounter.get(productKey) || 0) + 1;
+      productSerialCounter.set(productKey, nextSerial);
+
+      accounts.push({
+        slNo: nextSerial,
+        accountNo,
+        accountName,
+        mobileNo: mobileItem ? mobileItem.str.trim() : '',
+        openDate: dateItem ? dateItem.str.replace(/-/g, '/') : '',
+        status: statusItem ? statusItem.str.trim().toUpperCase() : 'ACTIVATED',
+        productName,
+      });
+    }
+  }
+
+  return {
+    accounts,
+    pageCount: pdf.numPages,
+    products: Array.from(productSet),
+    pdfInternalDuplicates,
+  };
+}
+
+export function getTodayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function isoToDisplayDate(iso: string): string {
+  if (!iso) return '';
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(iso)) return iso;
+  const parts = iso.split('-');
+  if (parts.length !== 3) return iso;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}

@@ -1,0 +1,134 @@
+import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeFirestore, getDocFromServer, doc, memoryLocalCache } from 'firebase/firestore';
+import { getAuth, setPersistence, inMemoryPersistence, signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
+import { getStorage } from 'firebase/storage';
+import firebaseConfig from '../firebase-applet-config.json';
+
+console.log("Firebase: Initializing with Project ID:", firebaseConfig.projectId);
+
+let app: any;
+try {
+  if (getApps().length > 0) {
+    app = getApp();
+  } else {
+    app = initializeApp(firebaseConfig);
+  }
+} catch (err) {
+  console.error("Firebase initialization error:", err);
+}
+
+// Initialize Firestore with memory cache for better stability in certain environments
+const databaseId = (firebaseConfig as any).firestoreDatabaseId || '(default)';
+export const db = initializeFirestore(app, {
+  localCache: memoryLocalCache(),
+}, databaseId);
+export const auth = getAuth(app);
+export const storage = getStorage(app);
+
+// Use inMemoryPersistence so user must login on every single app load/refresh/entrance
+setPersistence(auth, inMemoryPersistence)
+  .then(() => {
+    console.log("Firebase: Persistence set to memory");
+    // Explicitly sign out to clear any lingering IndexedDB/LocalStorage sessions from previous settings
+    return signOut(auth);
+  })
+  .catch(err => console.error("Firebase: Persistence error:", err));
+
+export const loginWithEmail = (email: string, password: string) => {
+  console.log("Firebase: Calling signInWithEmailAndPassword for", email);
+  return signInWithEmailAndPassword(auth, email, password);
+};
+
+export const logout = () => {
+  return signOut(auth);
+};
+
+export { onAuthStateChanged };
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface SafeFirestoreErrorInfo {
+  error: string;
+  code: string;
+  operationType: OperationType;
+  path: string | null;
+  isAuthenticated: boolean;
+}
+
+export function reportFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): string {
+  const errObj = error as { code?: string; message?: string } | null;
+  const code = typeof errObj?.code === 'string' ? errObj.code : 'unknown';
+  const message =
+    error instanceof Error ? error.message : typeof errObj?.message === 'string' ? errObj.message : String(error);
+
+  const errInfo: SafeFirestoreErrorInfo = {
+    error: message,
+    code,
+    operationType,
+    path,
+    isAuthenticated: Boolean(auth.currentUser),
+  };
+  console.error('Firestore Error:', JSON.stringify(errInfo));
+
+  if (code === 'permission-denied') {
+    return `Permission denied while trying to access ${path || 'data'}.`;
+  }
+  if (code === 'unavailable' || message.toLowerCase().includes('offline')) {
+    return 'Unable to reach the database. Please check your connection and try again.';
+  }
+  return message || `Failed to load ${path || 'data'}.`;
+}
+
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const safeMessage = reportFirestoreError(error, operationType, path);
+  throw new Error(safeMessage);
+}
+
+// Validate Connection to Firestore with retry logic
+async function testConnection() {
+  const checkConnection = async (attempt: number = 1) => {
+    try {
+      const dbId = (firebaseConfig as any).firestoreDatabaseId || '(default)';
+      console.log(`Firestore: Checking connection to database: ${dbId}, attempt ${attempt}`);
+      // Use getDocFromServer to force a network request
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      console.log("Firestore connection successful");
+    } catch (error: any) {
+      const errorMsg = error?.message || String(error);
+      const errorCode = error?.code || 'unknown';
+
+      // A permission-denied response proves Firestore is reachable and enforcing rules
+      // (expected before login if test/connection rule is not yet published).
+      if (errorCode === 'permission-denied') {
+        console.log('Firestore reachable (security rules active).');
+        return;
+      }
+
+      console.warn(`Firestore connection attempt ${attempt} failed: [${errorCode}] ${errorMsg}`);
+
+      if (attempt <= 3) {
+        console.log(`Retrying in 2 seconds (attempt ${attempt + 1})...`);
+        setTimeout(() => checkConnection(attempt + 1), 2000);
+      } else {
+        if (errorMsg.includes('the client is offline')) {
+          console.error("Please check your Firebase configuration. The client is offline.");
+        } else {
+          console.error("Firestore connection could not be established:", errorMsg, errorCode);
+        }
+      }
+    }
+  };
+  checkConnection();
+}
+testConnection();

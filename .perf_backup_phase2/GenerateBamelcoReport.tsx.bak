@@ -1,0 +1,1862 @@
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { collection, getDocs } from 'firebase/firestore';
+import { db, reportFirestoreError, OperationType } from './firebase';
+import { useAuth } from './AuthContext';
+import { toast } from 'sonner';
+import {
+  Search,
+  RefreshCw,
+  Loader2,
+  AlertCircle,
+  FileSpreadsheet,
+  FileText,
+  Printer,
+  CheckSquare,
+  Square,
+  ClipboardList,
+  History,
+  Settings2,
+  X,
+  Check,
+  RotateCcw,
+} from 'lucide-react';
+import { cn, getLocalDateString } from './lib/utils';
+import {
+  type BamelcoStatus,
+  formatBamelcoTimestamp,
+  getProductShortName,
+  updateBamelcoStatusAtomic,
+} from './lib/bamelco';
+import {
+  FIXED_BANK_NAME_BN,
+  FIXED_OUTLET_NAME_BN,
+  REPORT_01_TITLE,
+  REPORT_02_MANAGER_LINE,
+  REPORT_02_SUBJECT_LINE,
+  REPORT_02_TYPE_HEADER,
+  REPORT_02_FOOTER_LINE,
+  REPORT_02_SIGNATURES,
+  type ReportAccountItem,
+  type SummaryReportRow,
+  type BamelcoReportBatchRecord,
+  mapDocToReportAccount,
+  deduplicateByAccountNo,
+  sortAccountsForBamelcoReport,
+  extractProductDuration,
+  getDetailedAccountTypeLabel,
+  computeSummaryReportRows,
+  formatBengaliDate,
+  createBamelcoReportBatch,
+  fetchRecentReportBatches,
+  exportSummaryReportExcel,
+  exportDetailedReportExcel,
+  exportReportPagesToPdf,
+  exportMixedOrientationPagesToPdf,
+  saveBamelcoReportSettings,
+} from './lib/bamelcoReport';
+
+type PageTab = 'select' | 'reports' | 'history';
+type ReportViewMode = 'both' | 'summary' | 'detailed';
+
+const DETAILED_PDF_ROWS_PER_PAGE = 26;
+const DETAILED_PDF_ROWS_LAST_PAGE = 20; // leaves clean space for footer + 1-row 4 signatures
+const BENGALI_FONT_STYLE: React.CSSProperties = {
+  fontFamily: "'SolaimanLipi', 'Noto Sans Bengali', sans-serif",
+};
+
+function paginateDetailedAccounts<T>(items: T[]): T[][] {
+  if (items.length === 0) return [[]];
+  const pages: T[][] = [];
+  let cursor = 0;
+  while (cursor < items.length) {
+    const remaining = items.length - cursor;
+    if (remaining <= DETAILED_PDF_ROWS_LAST_PAGE) {
+      pages.push(items.slice(cursor));
+      break;
+    }
+    const take =
+      remaining <= DETAILED_PDF_ROWS_PER_PAGE
+        ? DETAILED_PDF_ROWS_LAST_PAGE
+        : DETAILED_PDF_ROWS_PER_PAGE;
+    pages.push(items.slice(cursor, cursor + take));
+    cursor += take;
+  }
+  return pages;
+}
+
+export const GenerateBamelcoReport: React.FC = () => {
+  const { user, role, appSettings } = useAuth();
+  const canManageReport = role === 'admin' || role === 'super_admin';
+  const currentUserLabel = user?.displayName || user?.email || 'Unknown';
+
+  const [activeTab, setActiveTab] = useState<PageTab>('select');
+  const [reportViewMode, setReportViewMode] = useState<ReportViewMode>('both');
+
+  // Master data from outlet_accounts
+  const [allActiveAccounts, setAllActiveAccounts] = useState<ReportAccountItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Selection state (keyed by accountNo; ALL pending selected by default)
+  const [selectedAccountNos, setSelectedAccountNos] = useState<Set<string>>(new Set());
+  const [searchTerm, setSearchTerm] = useState('');
+
+  // Editable report metadata (reads app_settings/config, never invents fake text)
+  const [showSettings, setShowSettings] = useState(false);
+  const [linkBranch, setLinkBranch] = useState('');
+  const [instructionText, setInstructionText] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  useEffect(() => {
+    if (appSettings?.linkBranch !== undefined) {
+      setLinkBranch(appSettings.linkBranch || '');
+    }
+    if (appSettings?.bamelcoReportInstruction !== undefined) {
+      setInstructionText(appSettings.bamelcoReportInstruction || '');
+    }
+  }, [appSettings?.linkBranch, appSettings?.bamelcoReportInstruction]);
+
+  // Confirmation modal & batch creation
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [generating, setGenerating] = useState(false);
+
+  // Snapshot of the currently viewed/generated report
+  const [activeBatch, setActiveBatch] = useState<BamelcoReportBatchRecord | null>(null);
+  const [generatedSelectedAccounts, setGeneratedSelectedAccounts] = useState<ReportAccountItem[] | null>(null);
+  const [generatedSummarySnapshot, setGeneratedSummarySnapshot] = useState<{
+    rows: SummaryReportRow[];
+    totals: { totalOpened: number; sentToBranch: number; retainedInOutlet: number };
+  } | null>(null);
+  const [generatedDateBn, setGeneratedDateBn] = useState<string>(() => formatBengaliDate(new Date()));
+
+  // Export progress & on-demand off-screen PDF container mount
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const [pdfMountMode, setPdfMountMode] = useState<'both' | 'summary' | 'detailed' | null>(null);
+
+  // Report History + selected batch + inline status toggle
+  const [batches, setBatches] = useState<BamelcoReportBatchRecord[]>([]);
+  const [loadingBatches, setLoadingBatches] = useState(false);
+  const [selectedHistoryBatchId, setSelectedHistoryBatchId] = useState<string | null>(null);
+  const [togglingAccountId, setTogglingAccountId] = useState<string | null>(null);
+
+  // Off-screen clean A4 containers for crisp Bangla PDF capture (mounted only during export)
+  const summaryPdfRef = useRef<HTMLDivElement | null>(null);
+  const detailedPdfPageRefs = useRef<(HTMLDivElement | null)[]>([]);
+
+  const mountPdfDomAndWait = useCallback(async (mode: 'both' | 'summary' | 'detailed') => {
+    if (mode === 'both' || mode === 'detailed') {
+      detailedPdfPageRefs.current = [];
+    }
+    setPdfMountMode(mode);
+    // Allow React to commit the off-screen nodes and the browser to lay them out
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+    if (typeof document !== 'undefined' && (document as any).fonts?.ready) {
+      try {
+        await (document as any).fonts.ready;
+      } catch {
+        // Proceed even if fonts API throws
+      }
+    }
+  }, []);
+
+  const loadAccounts = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const snap = await getDocs(collection(db, 'outlet_accounts'));
+      const mapped = snap.docs.map(mapDocToReportAccount).filter((a) => !a.archived);
+      const deduped = deduplicateByAccountNo<ReportAccountItem>(mapped);
+      setAllActiveAccounts(deduped);
+
+      // Select ALL pending accounts by default on fresh load
+      const pendingNos = deduped
+        .filter((a) => a.bamelcoStatus === 'PENDING')
+        .map((a) => a.accountNo);
+      setSelectedAccountNos(new Set(pendingNos));
+    } catch (err: any) {
+      const msg = reportFirestoreError(err, OperationType.GET, 'outlet_accounts');
+      setLoadError(msg || err?.message || 'Failed to load account list.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadBatches = useCallback(async () => {
+    setLoadingBatches(true);
+    try {
+      const list = await fetchRecentReportBatches();
+      setBatches(list);
+      setSelectedHistoryBatchId((prev) => prev || list[0]?.id || null);
+    } catch (err: any) {
+      console.warn('Could not load BAMELCO report batches:', err);
+    } finally {
+      setLoadingBatches(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAccounts();
+    loadBatches();
+  }, [loadAccounts, loadBatches]);
+
+  // All accounts indexed by accountNo for instant live lookup in History
+  const accountsByNo = useMemo(() => {
+    const map = new Map<string, ReportAccountItem>();
+    for (const acc of allActiveAccounts) {
+      map.set(acc.accountNo, acc);
+    }
+    return map;
+  }, [allActiveAccounts]);
+
+  // All PENDING accounts strictly sorted: Deposit (PDF order) → ITD (duration asc) → MTDR (Days→Months→Years asc) → SL asc
+  const sortedPendingAccounts = useMemo(() => {
+    const pending = allActiveAccounts.filter((a) => a.bamelcoStatus === 'PENDING');
+    return sortAccountsForBamelcoReport(pending);
+  }, [allActiveAccounts]);
+
+  // Search filter strictly narrows visible rows without modifying hidden row selections
+  const visiblePendingAccounts = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return sortedPendingAccounts;
+    return sortedPendingAccounts.filter(
+      (a) =>
+        a.accountNo.toLowerCase().includes(q) ||
+        a.accountName.toLowerCase().includes(q) ||
+        a.productName.toLowerCase().includes(q) ||
+        a.category.toLowerCase().includes(q) ||
+        a.mobileNo.toLowerCase().includes(q) ||
+        String(a.slNo).includes(q)
+    );
+  }, [sortedPendingAccounts, searchTerm]);
+
+  const totalPendingCount = sortedPendingAccounts.length;
+  const selectedPendingAccounts = useMemo(
+    () => sortedPendingAccounts.filter((a) => selectedAccountNos.has(a.accountNo)),
+    [sortedPendingAccounts, selectedAccountNos]
+  );
+  const selectedCount = selectedPendingAccounts.length;
+  const retainedCount = Math.max(0, totalPendingCount - selectedCount);
+
+  // Active dataset used in Reports tab (snapshot when batch generated/opened, otherwise live selection)
+  const reportSelectedAccounts = useMemo(() => {
+    if (generatedSelectedAccounts) return generatedSelectedAccounts;
+    return selectedPendingAccounts;
+  }, [generatedSelectedAccounts, selectedPendingAccounts]);
+
+  const reportSelectedNoSet = useMemo(
+    () => new Set(reportSelectedAccounts.map((a) => a.accountNo)),
+    [reportSelectedAccounts]
+  );
+
+  const needsLiveSummary =
+    !generatedSummarySnapshot &&
+    (activeTab === 'reports' || pdfMountMode === 'both' || pdfMountMode === 'summary');
+
+  const liveSummaryData = useMemo(
+    () =>
+      needsLiveSummary
+        ? computeSummaryReportRows(allActiveAccounts, reportSelectedNoSet)
+        : {
+            rows: [] as SummaryReportRow[],
+            totals: {
+              totalOpened: 0,
+              sentToBranch: 0,
+              completedPreviously: 0,
+              selectedInBatch: 0,
+              retainedInOutlet: 0,
+            },
+          },
+    [needsLiveSummary, allActiveAccounts, reportSelectedNoSet]
+  );
+
+  const summaryData = generatedSummarySnapshot
+    ? {
+        rows: generatedSummarySnapshot.rows,
+        totals: {
+          ...generatedSummarySnapshot.totals,
+          completedPreviously: 0,
+          selectedInBatch: 0,
+        },
+      }
+    : liveSummaryData;
+
+  const needsDetailedPdfPages = pdfMountMode === 'both' || pdfMountMode === 'detailed';
+
+  const detailedPdfPages = useMemo(
+    () => (needsDetailedPdfPages ? paginateDetailedAccounts(reportSelectedAccounts) : []),
+    [needsDetailedPdfPages, reportSelectedAccounts]
+  );
+
+  // Active batch shown in History tab (defaults to the latest generated report)
+  const activeHistoryBatch = useMemo(() => {
+    if (batches.length === 0) return null;
+    if (selectedHistoryBatchId) {
+      const found = batches.find((b) => b.id === selectedHistoryBatchId);
+      if (found) return found;
+    }
+    return batches[0];
+  }, [batches, selectedHistoryBatchId]);
+
+  const activeHistoryAccounts = useMemo(() => {
+    if (!activeHistoryBatch) return [];
+    const items: ReportAccountItem[] = [];
+    for (const no of activeHistoryBatch.selected_account_nos) {
+      const live = accountsByNo.get(no);
+      if (live) items.push(live);
+    }
+    return sortAccountsForBamelcoReport(items);
+  }, [activeHistoryBatch, accountsByNo]);
+
+  const toggleAccountSelection = (accountNo: string) => {
+    setSelectedAccountNos((prev) => {
+      const next = new Set(prev);
+      if (next.has(accountNo)) {
+        next.delete(accountNo);
+      } else {
+        next.add(accountNo);
+      }
+      return next;
+    });
+  };
+
+  const allVisibleSelected =
+    visiblePendingAccounts.length > 0 &&
+    visiblePendingAccounts.every((a) => selectedAccountNos.has(a.accountNo));
+
+  const toggleSelectAllVisible = () => {
+    setSelectedAccountNos((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        visiblePendingAccounts.forEach((a) => next.delete(a.accountNo));
+      } else {
+        visiblePendingAccounts.forEach((a) => next.add(a.accountNo));
+      }
+      return next;
+    });
+  };
+
+  const handleSaveSettings = async () => {
+    if (!canManageReport) {
+      toast.error('শুধু Admin বা Super Admin সেটিংস সংরক্ষণ করতে পারবেন।');
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      await saveBamelcoReportSettings({
+        linkBranch,
+        bamelcoReportInstruction: instructionText,
+      });
+      toast.success('Report settings saved.');
+      setShowSettings(false);
+    } catch (err: any) {
+      const msg = reportFirestoreError(err, OperationType.WRITE, 'app_settings/config');
+      toast.error(msg || err?.message || 'Failed to save settings.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleOpenConfirm = () => {
+    if (selectedCount === 0) {
+      toast.error('Please select at least one pending account.');
+      return;
+    }
+    setConfirmOpen(true);
+  };
+
+  const handleConfirmGenerate = async () => {
+    if (selectedCount === 0) return;
+    setGenerating(true);
+    try {
+      // Snapshot BEFORE flipping selected accounts to COMPLETED so Report 01 counts remain exact
+      const snapshotSelected = sortAccountsForBamelcoReport(
+        deduplicateByAccountNo<ReportAccountItem>(selectedPendingAccounts)
+      );
+      const snapshotSummary = computeSummaryReportRows(
+        allActiveAccounts,
+        new Set(snapshotSelected.map((a) => a.accountNo))
+      );
+      const snapshotTotals = {
+        totalOpened: snapshotSummary.totals.totalOpened,
+        sentToBranch: snapshotSummary.totals.sentToBranch,
+        retainedInOutlet: snapshotSummary.totals.retainedInOutlet,
+      };
+
+      let savedBatch: BamelcoReportBatchRecord | null = null;
+      if (canManageReport) {
+        savedBatch = await createBamelcoReportBatch({
+          selectedAccounts: snapshotSelected,
+          totalPending: totalPendingCount,
+          totalRetained: retainedCount,
+          linkBranch,
+          instructionText,
+          summaryRows: snapshotSummary.rows,
+          summaryTotals: snapshotTotals,
+          createdBy: currentUserLabel,
+        });
+
+        // Update local state immediately: selected → COMPLETED, unselected remain PENDING
+        const completedNos = new Set(snapshotSelected.map((a) => a.accountNo));
+        setAllActiveAccounts((prev) =>
+          prev.map((a) =>
+            completedNos.has(a.accountNo) ? { ...a, bamelcoStatus: 'COMPLETED' } : a
+          )
+        );
+        setSelectedAccountNos((prev) => {
+          const next = new Set(prev);
+          completedNos.forEach((no) => next.delete(no));
+          return next;
+        });
+        setBatches((prev) => [savedBatch!, ...prev]);
+        setSelectedHistoryBatchId(savedBatch.id);
+      }
+
+      setActiveBatch(savedBatch);
+      setGeneratedSelectedAccounts(snapshotSelected);
+      setGeneratedSummarySnapshot({
+        rows: snapshotSummary.rows,
+        totals: snapshotTotals,
+      });
+      setGeneratedDateBn(savedBatch?.report_date_bn || formatBengaliDate(new Date()));
+      setConfirmOpen(false);
+      setActiveTab('reports');
+      setReportViewMode('both');
+      toast.success(
+        canManageReport
+          ? `${snapshotSelected.length} accounts marked COMPLETED and both A4 reports generated.`
+          : 'Both A4 reports are ready.'
+      );
+    } catch (err: any) {
+      console.error('Generate BAMELCO Report error:', err);
+      toast.error(err?.message || 'Failed to generate report.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  // Toggle status of an account right from History tab (PENDING ↔ COMPLETED)
+  const handleToggleHistoryAccountStatus = async (acc: ReportAccountItem) => {
+    if (!canManageReport) {
+      toast.error('Only Admin or Super Admin can change status.');
+      return;
+    }
+    const nextStatus: BamelcoStatus = acc.bamelcoStatus === 'COMPLETED' ? 'PENDING' : 'COMPLETED';
+    setTogglingAccountId(acc.id);
+    try {
+      await updateBamelcoStatusAtomic({
+        accountId: acc.id,
+        accountNo: acc.accountNo,
+        accountName: acc.accountName,
+        productName: acc.productName,
+        category: acc.category,
+        newStatus: nextStatus,
+        updatedBy: currentUserLabel,
+        note: `Updated from BAMELCO Report History (${activeHistoryBatch?.id || ''})`,
+        updateMethod: 'Individual',
+      });
+
+      setAllActiveAccounts((prev) =>
+        prev.map((item) =>
+          item.id === acc.id ? { ...item, bamelcoStatus: nextStatus } : item
+        )
+      );
+
+      if (nextStatus === 'PENDING') {
+        setSelectedAccountNos((prev) => {
+          const next = new Set(prev);
+          next.add(acc.accountNo);
+          return next;
+        });
+      } else {
+        setSelectedAccountNos((prev) => {
+          const next = new Set(prev);
+          next.delete(acc.accountNo);
+          return next;
+        });
+      }
+
+      toast.success(`${acc.accountNo} is now ${nextStatus}.`);
+    } catch (err: any) {
+      console.error('History status toggle error:', err);
+      toast.error(err?.message || 'Failed to update status.');
+    } finally {
+      setTogglingAccountId(null);
+    }
+  };
+
+  const handleOpenBatchInPreview = (batch: BamelcoReportBatchRecord) => {
+    const noSet = new Set(batch.selected_account_nos);
+    const matched = sortAccountsForBamelcoReport(
+      allActiveAccounts.filter((a) => noSet.has(a.accountNo))
+    );
+    setActiveBatch(batch);
+    setGeneratedSelectedAccounts(matched);
+    if (batch.summary_rows && batch.summary_rows.length > 0) {
+      setGeneratedSummarySnapshot({
+        rows: batch.summary_rows,
+        totals: batch.summary_totals,
+      });
+    } else {
+      setGeneratedSummarySnapshot(null);
+    }
+    setGeneratedDateBn(batch.report_date_bn || formatBengaliDate(new Date()));
+    if (batch.link_branch) setLinkBranch(batch.link_branch);
+    if (batch.instruction_text) setInstructionText(batch.instruction_text);
+    setActiveTab('reports');
+    setReportViewMode('both');
+  };
+
+  const handleDownloadBothPdf = async () => {
+    setExportingKey('both-pdf');
+    try {
+      await mountPdfDomAndWait('both');
+      const pages: { element: HTMLElement; orientation: 'portrait' | 'landscape' }[] = [];
+      if (summaryPdfRef.current) {
+        pages.push({ element: summaryPdfRef.current, orientation: 'landscape' });
+      }
+      const detailEls = detailedPdfPageRefs.current.filter(
+        (el): el is HTMLDivElement => el !== null
+      );
+      for (const el of detailEls) {
+        pages.push({ element: el, orientation: 'portrait' });
+      }
+      if (pages.length === 0) return;
+
+      await exportMixedOrientationPagesToPdf({
+        pages,
+        fileName: `BAMELCO-Reports-A4-${getLocalDateString()}.pdf`,
+      });
+      toast.success('Both A4 reports downloaded as PDF.');
+    } catch (err: any) {
+      console.error('Combined PDF error:', err);
+      toast.error('Failed to export PDF.');
+    } finally {
+      setPdfMountMode(null);
+      setExportingKey(null);
+    }
+  };
+
+  const handleDownloadSummaryExcel = async () => {
+    setExportingKey('summary-xlsx');
+    try {
+      await exportSummaryReportExcel({
+        reportDateBn: generatedDateBn,
+        linkBranch,
+        instructionText,
+        rows: summaryData.rows,
+        totals: {
+          totalOpened: summaryData.totals.totalOpened,
+          sentToBranch: summaryData.totals.sentToBranch,
+          retainedInOutlet: summaryData.totals.retainedInOutlet,
+        },
+        batchId: activeBatch?.id,
+      });
+      toast.success('Report 01 Excel downloaded.');
+    } catch (err: any) {
+      console.error('Summary Excel error:', err);
+      toast.error('Failed to export Excel.');
+    } finally {
+      setExportingKey(null);
+    }
+  };
+
+  const handleDownloadDetailedExcel = async () => {
+    if (reportSelectedAccounts.length === 0) {
+      toast.error('No accounts selected.');
+      return;
+    }
+    setExportingKey('detailed-xlsx');
+    try {
+      await exportDetailedReportExcel({
+        reportDateBn: generatedDateBn,
+        linkBranch,
+        selectedAccounts: reportSelectedAccounts,
+        batchId: activeBatch?.id,
+      });
+      toast.success('Report 02 Excel downloaded.');
+    } catch (err: any) {
+      console.error('Detailed Excel error:', err);
+      toast.error('Failed to export Excel.');
+    } finally {
+      setExportingKey(null);
+    }
+  };
+
+  const handleDownloadSummaryPdf = async () => {
+    setExportingKey('summary-pdf');
+    try {
+      await mountPdfDomAndWait('summary');
+      if (!summaryPdfRef.current) return;
+      await exportReportPagesToPdf({
+        pageElements: [summaryPdfRef.current],
+        orientation: 'landscape',
+        fileName: `Shakha-BAMELCO-Summary-${getLocalDateString()}.pdf`,
+      });
+      toast.success('Report 01 PDF downloaded.');
+    } catch (err: any) {
+      console.error('Summary PDF error:', err);
+      toast.error('Failed to export PDF.');
+    } finally {
+      setPdfMountMode(null);
+      setExportingKey(null);
+    }
+  };
+
+  const handleDownloadDetailedPdf = async () => {
+    setExportingKey('detailed-pdf');
+    try {
+      await mountPdfDomAndWait('detailed');
+      const pages = detailedPdfPageRefs.current.filter(
+        (el): el is HTMLDivElement => el !== null
+      );
+      if (pages.length === 0) return;
+      await exportReportPagesToPdf({
+        pageElements: pages,
+        orientation: 'portrait',
+        fileName: `BAMELCO-Detailed-List-${getLocalDateString()}.pdf`,
+      });
+      toast.success('Report 02 PDF downloaded.');
+    } catch (err: any) {
+      console.error('Detailed PDF error:', err);
+      toast.error('Failed to export PDF.');
+    } finally {
+      setPdfMountMode(null);
+      setExportingKey(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5 pb-20">
+      {/* Top Tab Bar — clean separation prevents ANY mobile overlap */}
+      <div className="flex items-center border-b border-slate-200 gap-2 no-print">
+        <div className="flex-1 min-w-0 flex items-center overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setActiveTab('select')}
+            className={cn(
+              'flex items-center gap-1.5 px-2.5 sm:px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap shrink-0 transition-colors',
+              activeTab === 'select'
+                ? 'border-emerald-600 text-emerald-700'
+                : 'border-transparent text-slate-500 hover:text-slate-700'
+            )}
+          >
+            <CheckSquare className="w-4 h-4 shrink-0" />
+            <span className="hidden sm:inline">Pending Selection</span>
+            <span className="sm:hidden">Pending</span>
+            <span className="text-[11px] opacity-75">({totalPendingCount})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('reports')}
+            className={cn(
+              'flex items-center gap-1.5 px-2.5 sm:px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap shrink-0 transition-colors',
+              activeTab === 'reports'
+                ? 'border-emerald-600 text-emerald-700'
+                : 'border-transparent text-slate-500 hover:text-slate-700'
+            )}
+          >
+            <ClipboardList className="w-4 h-4 shrink-0" />
+            <span>Reports</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('history')}
+            className={cn(
+              'flex items-center gap-1.5 px-2.5 sm:px-4 py-3 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap shrink-0 transition-colors',
+              activeTab === 'history'
+                ? 'border-emerald-600 text-emerald-700'
+                : 'border-transparent text-slate-500 hover:text-slate-700'
+            )}
+          >
+            <History className="w-4 h-4 shrink-0" />
+            <span className="hidden sm:inline">Report History</span>
+            <span className="sm:hidden">History</span>
+          </button>
+        </div>
+
+        <div className="shrink-0 flex items-center gap-1.5 pl-2 bg-slate-50/0">
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 transition-colors"
+            title="Report Settings (Link Branch & Note)"
+          >
+            <Settings2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              loadAccounts();
+              loadBatches();
+            }}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors"
+            title="Refresh"
+          >
+            <RefreshCw className={cn('w-3.5 h-3.5', loading && 'animate-spin')} />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible Report Settings */}
+      {showSettings && (
+        <div className="border-b border-slate-200 pb-4 space-y-3 no-print">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-800">Report Header Settings</h3>
+            <button
+              type="button"
+              onClick={() => setShowSettings(false)}
+              className="p-1 text-slate-400 hover:text-slate-600"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Link Branch
+              </label>
+              <input
+                type="text"
+                value={linkBranch}
+                onChange={(e) => setLinkBranch(e.target.value)}
+                placeholder="Enter link branch name"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Outlet Name
+              </label>
+              <input
+                type="text"
+                value={FIXED_OUTLET_NAME_BN}
+                readOnly
+                className="w-full px-3 py-2 text-sm border border-slate-200 bg-slate-50 text-slate-700 rounded-md"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">
+              Report 01 Note (Optional)
+            </label>
+            <textarea
+              value={instructionText}
+              onChange={(e) => setInstructionText(e.target.value)}
+              rows={2}
+              placeholder="Optional note for Report 01 header"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600"
+            />
+          </div>
+          {canManageReport && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={handleSaveSettings}
+                disabled={savingSettings}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {savingSettings ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" />
+                )}
+                <span>Save Settings</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Loading / Error states */}
+      {loading && (
+        <div className="flex items-center justify-center py-16 text-slate-500 text-sm gap-2">
+          <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
+          <span>Loading pending accounts...</span>
+        </div>
+      )}
+
+      {!loading && loadError && (
+        <div className="flex items-start gap-2 p-3 border border-rose-200 bg-rose-50 text-rose-700 text-sm rounded-md">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{loadError}</span>
+        </div>
+      )}
+
+      {/* TAB 1: PENDING ACCOUNT SELECTION */}
+      {!loading && !loadError && activeTab === 'select' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-3 gap-3 sm:gap-4 border-b border-slate-200 pb-4">
+            <div>
+              <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Total Pending
+              </p>
+              <p className="text-xl sm:text-2xl font-extrabold text-slate-900 mt-0.5">
+                {totalPendingCount}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                Selected
+              </p>
+              <p className="text-xl sm:text-2xl font-extrabold text-emerald-700 mt-0.5">
+                {selectedCount}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-amber-700">
+                Unselected
+              </p>
+              <p className="text-xl sm:text-2xl font-extrabold text-amber-700 mt-0.5">
+                {retainedCount}
+              </p>
+            </div>
+          </div>
+
+          {/* Search & quick select bar */}
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+            <div className="flex-1 max-w-md">
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                Search
+              </label>
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Account No, Name, Product, Category or SL"
+                  className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedAccountNos(new Set(sortedPendingAccounts.map((a) => a.accountNo)))
+                }
+                className="px-2.5 py-1.5 border border-slate-300 rounded-md font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Select All ({totalPendingCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedAccountNos(new Set())}
+                className="px-2.5 py-1.5 border border-slate-300 rounded-md font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Unselect All
+              </button>
+            </div>
+          </div>
+
+          {/* Pending Accounts Selection Table */}
+          {visiblePendingAccounts.length === 0 ? (
+            <div className="py-12 text-center text-sm text-slate-500 border-t border-slate-200">
+              {totalPendingCount === 0
+                ? 'No pending BAMELCO accounts found.'
+                : 'No pending accounts match your search.'}
+            </div>
+          ) : (
+            <div className="overflow-x-auto border-t border-b border-slate-300">
+              <table className="w-max min-w-full border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-300 text-slate-700">
+                    <th className="px-3 py-2.5 border-r border-slate-200 text-center w-10">
+                      <button
+                        type="button"
+                        onClick={toggleSelectAllVisible}
+                        className="inline-flex items-center justify-center text-slate-600 hover:text-emerald-700"
+                        title={allVisibleSelected ? 'Unselect visible' : 'Select visible'}
+                      >
+                        {allVisibleSelected ? (
+                          <CheckSquare className="w-4 h-4 text-emerald-600" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 border-r border-slate-200 text-center font-bold whitespace-nowrap">
+                      Serial No.
+                    </th>
+                    <th className="px-3 py-2.5 border-r border-slate-200 text-center font-bold whitespace-nowrap">
+                      Account Number
+                    </th>
+                    <th className="px-3 py-2.5 border-r border-slate-200 text-center font-bold whitespace-nowrap">
+                      Account Name
+                    </th>
+                    <th className="px-3 py-2.5 border-r border-slate-200 text-center font-bold whitespace-nowrap">
+                      Category
+                    </th>
+                    <th className="px-3 py-2.5 border-r border-slate-200 text-center font-bold whitespace-nowrap">
+                      Product Name
+                    </th>
+                    <th className="px-3 py-2.5 border-r border-slate-200 text-center font-bold whitespace-nowrap">
+                      Product Duration
+                    </th>
+                    <th className="px-3 py-2.5 text-center font-bold whitespace-nowrap">
+                      Account Opening Date
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visiblePendingAccounts.map((acc) => {
+                    const checked = selectedAccountNos.has(acc.accountNo);
+                    const duration = extractProductDuration(acc.category, acc.productName);
+                    const catDisplay = acc.category === 'DPS' ? 'ITD' : acc.category;
+                    return (
+                      <tr
+                        key={acc.accountNo}
+                        onClick={() => toggleAccountSelection(acc.accountNo)}
+                        className={cn(
+                          'border-b border-slate-200 cursor-pointer transition-colors',
+                          checked
+                            ? 'hover:bg-emerald-50/40'
+                            : 'bg-amber-50/40 text-slate-500 hover:bg-amber-50/70'
+                        )}
+                      >
+                        <td
+                          className="px-3 py-2 border-r border-slate-200 text-center"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (e.target === e.currentTarget) {
+                              toggleAccountSelection(acc.accountNo);
+                            }
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleAccountSelection(acc.accountNo)}
+                            className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                          />
+                        </td>
+                        <td className="px-3 py-2 border-r border-slate-200 text-center font-semibold whitespace-nowrap">
+                          {acc.slNo || '—'}
+                        </td>
+                        <td className="px-3 py-2 border-r border-slate-200 text-center font-mono whitespace-nowrap">
+                          {acc.accountNo}
+                        </td>
+                        <td className="px-3 py-2 border-r border-slate-200 text-left font-medium text-slate-900 whitespace-nowrap">
+                          {acc.accountName}
+                        </td>
+                        <td className="px-3 py-2 border-r border-slate-200 text-center font-medium whitespace-nowrap">
+                          {catDisplay}
+                        </td>
+                        <td className="px-3 py-2 border-r border-slate-200 text-center whitespace-nowrap">
+                          {getProductShortName(acc.category, acc.productName)}
+                        </td>
+                        <td className="px-3 py-2 border-r border-slate-200 text-center whitespace-nowrap">
+                          {duration}
+                        </td>
+                        <td className="px-3 py-2 text-center whitespace-nowrap">
+                          {acc.openDate || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Bottom Generate Report Action Bar (clean, old text removed) */}
+          <div className="flex justify-end pt-2">
+            <button
+              type="button"
+              onClick={handleOpenConfirm}
+              disabled={selectedCount === 0}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-bold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Generate Report ({selectedCount})</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: GENERATED A4 REPORTS (BOTH REPORTS) */}
+      {!loading && !loadError && activeTab === 'reports' && (
+        <div className="space-y-4">
+          <div className="flex flex-col gap-3 border-b border-slate-200 pb-3 no-print">
+            {/* View Mode Toggle */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setReportViewMode('both')}
+                className={cn(
+                  'px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors',
+                  reportViewMode === 'both'
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
+                    : 'border-slate-300 text-slate-600 hover:bg-slate-50'
+                )}
+              >
+                Both A4 Reports
+              </button>
+              <button
+                type="button"
+                onClick={() => setReportViewMode('summary')}
+                className={cn(
+                  'px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors',
+                  reportViewMode === 'summary'
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
+                    : 'border-slate-300 text-slate-600 hover:bg-slate-50'
+                )}
+              >
+                Report 01: Summary
+              </button>
+              <button
+                type="button"
+                onClick={() => setReportViewMode('detailed')}
+                className={cn(
+                  'px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors',
+                  reportViewMode === 'detailed'
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
+                    : 'border-slate-300 text-slate-600 hover:bg-slate-50'
+                )}
+              >
+                Report 02: List ({reportSelectedAccounts.length})
+              </button>
+            </div>
+
+            {/* Download / Print Action Buttons */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadBothPdf}
+                disabled={exportingKey !== null || reportSelectedAccounts.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {exportingKey === 'both-pdf' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileText className="w-3.5 h-3.5" />
+                )}
+                <span>Download Both (A4 PDF)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadSummaryExcel}
+                disabled={exportingKey !== null}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 border border-emerald-600 rounded-md hover:bg-emerald-50 disabled:opacity-50"
+              >
+                {exportingKey === 'summary-xlsx' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                )}
+                <span>Report 01 Excel</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadDetailedExcel}
+                disabled={exportingKey !== null || reportSelectedAccounts.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 border border-emerald-600 rounded-md hover:bg-emerald-50 disabled:opacity-50"
+              >
+                {exportingKey === 'detailed-xlsx' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                )}
+                <span>Report 02 Excel</span>
+              </button>
+
+              {reportViewMode === 'summary' && (
+                <button
+                  type="button"
+                  onClick={handleDownloadSummaryPdf}
+                  disabled={exportingKey !== null}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 border border-slate-400 rounded-md hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Report 01 PDF</span>
+                </button>
+              )}
+
+              {reportViewMode === 'detailed' && (
+                <button
+                  type="button"
+                  onClick={handleDownloadDetailedPdf}
+                  disabled={exportingKey !== null || reportSelectedAccounts.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 border border-slate-400 rounded-md hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Report 02 PDF</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print A4</span>
+              </button>
+            </div>
+          </div>
+
+          {activeBatch && (
+            <div className="text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3 py-2 border border-slate-200 rounded-md no-print">
+              <span>
+                Batch: <strong className="font-mono text-slate-800">{activeBatch.id}</strong> —{' '}
+                <strong className="text-emerald-700">{activeBatch.total_selected} COMPLETED</strong>{' '}
+                | <strong className="text-amber-700">{activeBatch.total_retained} PENDING</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveTab('history')}
+                className="text-emerald-700 font-semibold hover:underline"
+              >
+                View in History
+              </button>
+            </div>
+          )}
+
+          {/* REPORT 01 — A4 SHEET */}
+          {(reportViewMode === 'both' || reportViewMode === 'summary') && (
+            <div
+              className={cn(
+                'bg-white border border-slate-300 p-4 sm:p-7 overflow-x-auto mx-auto shadow-sm print:shadow-none print:border-0 print:p-0',
+                reportViewMode === 'both' && 'print:break-after-page'
+              )}
+              style={BENGALI_FONT_STYLE}
+            >
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2 no-print">
+                A4 Page — Report 01 (Landscape)
+              </div>
+              <div className="min-w-[820px] max-w-[1040px] mx-auto space-y-3 text-slate-900">
+                <h2 className="text-center text-2xl font-bold">{REPORT_01_TITLE}</h2>
+                <p className="text-right text-sm font-semibold">তারিখঃ {generatedDateBn}</p>
+
+                {instructionText.trim() && (
+                  <p className="text-sm leading-relaxed whitespace-pre-wrap border-l-2 border-slate-300 pl-3">
+                    {instructionText.trim()}
+                  </p>
+                )}
+
+                <div className="space-y-1 text-sm font-semibold">
+                  <p>আউটলেটের নামঃ {FIXED_OUTLET_NAME_BN}</p>
+                  <p>
+                    লিংক শাখাঃ{' '}
+                    {linkBranch.trim() || ''}
+                  </p>
+                </div>
+
+                <table className="w-full border-collapse border border-slate-900 text-xs sm:text-sm mt-3">
+                  <thead>
+                    <tr className="bg-slate-100">
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[16%]">
+                        হিসাবের নাম
+                      </th>
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[12%]">
+                        এযাবত কাল হিসাব খোলার সংখ্যা
+                      </th>
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[12%]">
+                        লিংক শাখায় প্রেরিত হিসাব সংখ্যা
+                      </th>
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[12%]">
+                        আউটলেটে বিদ্যমান হিসাব সংখ্যা
+                      </th>
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[12%]">
+                        BAMLCO কর্তৃক স্বাক্ষরিত ফরম সংখ্যা (লিংক শাখায় পাঠানো ফর্মে)
+                      </th>
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[12%]">
+                        BAMLCO কর্তৃক স্বাক্ষর বিহীন ফরম সংখ্যা (লিংক শাখায় পাঠানো ফর্মে)
+                      </th>
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[12%]">
+                        শাখা ব্যবস্থাপক কর্তৃক স্বাক্ষরিত ফরম সংখ্যা
+                      </th>
+                      <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-[12%]">
+                        শাখা ব্যবস্থাপক কর্তৃক স্বাক্ষর বিহীন ফরম সংখ্যা
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {summaryData.rows.map((r) => (
+                      <tr key={r.key}>
+                        <td className="border border-slate-900 px-3 py-2 font-semibold text-left">
+                          {r.label}
+                        </td>
+                        <td className="border border-slate-900 px-2 py-2 text-center">
+                          {r.totalOpened}
+                        </td>
+                        <td className="border border-slate-900 px-2 py-2 text-center">
+                          {r.sentToBranch}
+                        </td>
+                        <td className="border border-slate-900 px-2 py-2 text-center">
+                          {r.retainedInOutlet}
+                        </td>
+                        <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                        <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                        <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                        <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                      </tr>
+                    ))}
+                    <tr className="bg-slate-50 font-bold">
+                      <td className="border border-slate-900 px-3 py-2 text-left">মোট</td>
+                      <td className="border border-slate-900 px-2 py-2 text-center">
+                        {summaryData.totals.totalOpened}
+                      </td>
+                      <td className="border border-slate-900 px-2 py-2 text-center">
+                        {summaryData.totals.sentToBranch}
+                      </td>
+                      <td className="border border-slate-900 px-2 py-2 text-center">
+                        {summaryData.totals.retainedInOutlet}
+                      </td>
+                      <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                      <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                      <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                      <td className="border border-slate-900 px-2 py-2 text-center"></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* REPORT 02 — A4 SHEET (matches attached PDF verbatim, no row gaps) */}
+          {(reportViewMode === 'both' || reportViewMode === 'detailed') && (
+            <div
+              className="bg-white border border-slate-300 p-4 sm:p-[0.5in] overflow-x-auto mx-auto shadow-sm print:shadow-none print:border-0 print:p-0"
+              style={BENGALI_FONT_STYLE}
+            >
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-2 no-print">
+                A4 Page — Report 02 (Portrait, 0.5&quot; Margin)
+              </div>
+              <div className="min-w-[660px] max-w-[794px] mx-auto text-slate-900">
+                <div className="text-center leading-tight">
+                  <h2 className="text-xl font-bold">{FIXED_BANK_NAME_BN}</h2>
+                  <p className="text-base font-bold mt-0.5">{FIXED_OUTLET_NAME_BN}</p>
+                </div>
+
+                <p className="text-right text-sm mt-2 mb-1">তারিখঃ {generatedDateBn}</p>
+
+                <div className="text-left text-sm leading-snug space-y-0.5 mb-3">
+                  <p>{REPORT_02_MANAGER_LINE}</p>
+                  <p>{FIXED_OUTLET_NAME_BN}</p>
+                  <p>{REPORT_02_SUBJECT_LINE}</p>
+                </div>
+
+                {reportSelectedAccounts.length === 0 ? (
+                  <div className="py-10 text-center text-sm text-slate-500 border border-slate-900">
+                    No accounts selected.
+                  </div>
+                ) : (
+                  <>
+                    <table className="w-full border-collapse border border-slate-900 text-xs sm:text-[13px]">
+                      <thead>
+                        <tr>
+                          <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-16">
+                            ক্রমিক নং
+                          </th>
+                          <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-28">
+                            ক্রমিক নং
+                            <br />
+                            (সফটওয়্যার)
+                          </th>
+                          <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-40">
+                            হিসাব নম্বর
+                          </th>
+                          <th className="border border-slate-900 px-2 py-2.5 text-center font-bold">
+                            গ্রাহকের নাম
+                          </th>
+                          <th className="border border-slate-900 px-2 py-2.5 text-center font-bold w-36">
+                            {REPORT_02_TYPE_HEADER}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {reportSelectedAccounts.map((acc, idx) => (
+                          <tr key={acc.accountNo}>
+                            <td className="border border-slate-900 px-2 py-1 text-center">
+                              {idx + 1}
+                            </td>
+                            <td className="border border-slate-900 px-2 py-1 text-center">
+                              {acc.slNo || '—'}
+                            </td>
+                            <td className="border border-slate-900 px-2 py-1 text-center">
+                              {acc.accountNo}
+                            </td>
+                            <td className="border border-slate-900 px-2.5 py-1 text-left">
+                              {acc.accountName}
+                            </td>
+                            <td className="border border-slate-900 px-2 py-1 text-center">
+                              {getDetailedAccountTypeLabel(acc.category, acc.productName)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+
+                    <div className="pt-8 text-slate-900">
+                      <p className="text-left pl-12 text-xs sm:text-[13px]">
+                        {REPORT_02_FOOTER_LINE}
+                      </p>
+
+                      <div className="grid grid-cols-4 gap-4 pt-20 text-center text-xs sm:text-[13px]">
+                        {REPORT_02_SIGNATURES.map((sig) => (
+                          <div key={sig} className="whitespace-nowrap">
+                            {sig}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: HISTORY — LATEST REPORT ACCOUNT LIST + STATUS TOGGLE + REGENERATE */}
+      {!loading && !loadError && activeTab === 'history' && (
+        <div className="space-y-5">
+          {loadingBatches ? (
+            <div className="flex items-center justify-center py-12 text-slate-500 text-sm gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+              <span>Loading report history...</span>
+            </div>
+          ) : batches.length === 0 ? (
+            <div className="py-12 text-center text-sm text-slate-500 border-t border-slate-200">
+              No report batches generated yet.
+            </div>
+          ) : (
+            <>
+              {/* Batch Selector List (latest highlighted by default) */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Generated Report Batches
+                </h3>
+                <div className="overflow-x-auto border-t border-b border-slate-300">
+                  <table className="w-max min-w-full border-collapse text-xs sm:text-sm">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-300 text-slate-700">
+                        <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                          Batch ID
+                        </th>
+                        <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                          Date
+                        </th>
+                        <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                          Selected
+                        </th>
+                        <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                          Pending Left
+                        </th>
+                        <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                          By
+                        </th>
+                        <th className="px-3 py-2 text-center font-bold">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {batches.map((b, idx) => {
+                        const isActive = activeHistoryBatch?.id === b.id;
+                        return (
+                          <tr
+                            key={b.id}
+                            onClick={() => setSelectedHistoryBatchId(b.id)}
+                            className={cn(
+                              'border-b border-slate-200 cursor-pointer transition-colors',
+                              isActive ? 'bg-emerald-50/70' : 'hover:bg-slate-50'
+                            )}
+                          >
+                            <td className="px-3 py-2 border-r border-slate-200 text-center font-mono whitespace-nowrap">
+                              {b.id}
+                              {idx === 0 && (
+                                <span className="ml-1.5 text-[10px] font-sans font-bold text-emerald-700">
+                                  (Latest)
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-200 text-center whitespace-nowrap">
+                              {b.report_date_bn ||
+                                b.report_date ||
+                                formatBamelcoTimestamp(b.created_at)}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-200 text-center font-semibold text-emerald-700">
+                              {b.total_selected}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-200 text-center font-semibold text-amber-700">
+                              {b.total_retained}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-200 text-center whitespace-nowrap">
+                              {b.created_by}
+                            </td>
+                            <td className="px-3 py-2 text-center whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenBatchInPreview(b);
+                                }}
+                                className="text-xs font-semibold text-emerald-700 hover:underline"
+                              >
+                                Open A4 Reports
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Selected/Latest Batch Account List with Live Status Toggle */}
+              {activeHistoryBatch && (
+                <div className="space-y-3 pt-1">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Report Account List —{' '}
+                      <span className="font-mono text-emerald-700">
+                        {activeHistoryBatch.id}
+                      </span>
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenBatchInPreview(activeHistoryBatch)}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 shrink-0"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Open A4 Reports</span>
+                    </button>
+                  </div>
+
+                  {activeHistoryAccounts.length === 0 ? (
+                    <div className="py-8 text-center text-sm text-slate-500 border-t border-slate-200">
+                      No active accounts found in this batch.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto border-t border-b border-slate-300">
+                      <table className="w-max min-w-full border-collapse text-xs sm:text-sm">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-300 text-slate-700">
+                            <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                              #
+                            </th>
+                            <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                              SL
+                            </th>
+                            <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                              Account Number
+                            </th>
+                            <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                              Account Name
+                            </th>
+                            <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                              Category
+                            </th>
+                            <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                              Product
+                            </th>
+                            <th className="px-3 py-2 border-r border-slate-200 text-center font-bold">
+                              Current Status
+                            </th>
+                            <th className="px-3 py-2 text-center font-bold">Change Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {activeHistoryAccounts.map((acc, idx) => {
+                            const isCompleted = acc.bamelcoStatus === 'COMPLETED';
+                            const isBusy = togglingAccountId === acc.id;
+                            return (
+                              <tr
+                                key={acc.accountNo}
+                                className="border-b border-slate-200 hover:bg-slate-50"
+                              >
+                                <td className="px-3 py-2 border-r border-slate-200 text-center font-semibold">
+                                  {idx + 1}
+                                </td>
+                                <td className="px-3 py-2 border-r border-slate-200 text-center">
+                                  {acc.slNo || '—'}
+                                </td>
+                                <td className="px-3 py-2 border-r border-slate-200 text-center font-mono whitespace-nowrap">
+                                  {acc.accountNo}
+                                </td>
+                                <td className="px-3 py-2 border-r border-slate-200 text-left font-medium text-slate-900 whitespace-nowrap">
+                                  {acc.accountName}
+                                </td>
+                                <td className="px-3 py-2 border-r border-slate-200 text-center whitespace-nowrap">
+                                  {acc.category === 'DPS' ? 'ITD' : acc.category}
+                                </td>
+                                <td className="px-3 py-2 border-r border-slate-200 text-center whitespace-nowrap">
+                                  {getProductShortName(acc.category, acc.productName)}
+                                </td>
+                                <td className="px-3 py-2 border-r border-slate-200 text-center font-bold whitespace-nowrap">
+                                  <span
+                                    className={
+                                      isCompleted ? 'text-emerald-700' : 'text-amber-700'
+                                    }
+                                  >
+                                    {acc.bamelcoStatus || 'PENDING'}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2 text-center whitespace-nowrap">
+                                  {canManageReport ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleHistoryAccountStatus(acc)}
+                                      disabled={isBusy}
+                                      className={cn(
+                                        'inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded border transition-colors disabled:opacity-50',
+                                        isCompleted
+                                          ? 'border-amber-500 text-amber-700 hover:bg-amber-50'
+                                          : 'border-emerald-600 text-emerald-700 hover:bg-emerald-50'
+                                      )}
+                                    >
+                                      {isBusy ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : isCompleted ? (
+                                        <RotateCcw className="w-3 h-3" />
+                                      ) : (
+                                        <Check className="w-3 h-3" />
+                                      )}
+                                      <span>
+                                        {isCompleted ? 'Mark Pending' : 'Mark Completed'}
+                                      </span>
+                                    </button>
+                                  ) : (
+                                    <span className="text-xs text-slate-400">Read-only</span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* CONFIRMATION DIALOG */}
+      {confirmOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 p-4 no-print">
+          <div className="bg-white w-full max-w-md rounded-lg shadow-xl border border-slate-200 p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-base font-bold text-slate-900">
+                Confirm BAMELCO Report
+              </h3>
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(false)}
+                disabled={generating}
+                className="p-1 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 border-t border-b border-slate-200 py-3 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-600">Total Pending:</span>
+                <span className="font-bold text-slate-900">{totalPendingCount}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-emerald-700">Selected (COMPLETED):</span>
+                <span className="font-bold text-emerald-700">{selectedCount}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-amber-700">Unselected (PENDING):</span>
+                <span className="font-bold text-amber-700">{retainedCount}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(false)}
+                disabled={generating}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmGenerate}
+                disabled={generating}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 rounded-md hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {generating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Confirm & Generate</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* OFF-SCREEN A4 PRINT/PDF CONTAINERS (mounted strictly on demand during PDF export) */}
+      {pdfMountMode !== null && (
+      <div
+        aria-hidden="true"
+        className="fixed left-[-99999px] top-0 pointer-events-none no-print"
+        style={BENGALI_FONT_STYLE}
+      >
+        {/* Report 01 Landscape A4 */}
+        {(pdfMountMode === 'both' || pdfMountMode === 'summary') && (
+        <div
+          ref={summaryPdfRef}
+          style={{
+            width: '1040px',
+            backgroundColor: '#ffffff',
+            color: '#0f172a',
+            padding: '0px',
+            ...BENGALI_FONT_STYLE,
+          }}
+        >
+          <div style={{ textAlign: 'center', fontSize: '26px', fontWeight: 700, marginBottom: '6px' }}>
+            {REPORT_01_TITLE}
+          </div>
+          <div style={{ textAlign: 'right', fontSize: '14px', fontWeight: 600, marginBottom: '12px' }}>
+            তারিখঃ {generatedDateBn}
+          </div>
+          {instructionText.trim() && (
+            <div
+              style={{
+                fontSize: '13px',
+                lineHeight: 1.55,
+                marginBottom: '12px',
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {instructionText.trim()}
+            </div>
+          )}
+          <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '4px' }}>
+            আউটলেটের নামঃ {FIXED_OUTLET_NAME_BN}
+          </div>
+          <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '14px' }}>
+            লিংক শাখাঃ {linkBranch.trim()}
+          </div>
+          <table
+            style={{
+              width: '100%',
+              borderCollapse: 'collapse',
+              border: '1px solid #0f172a',
+              fontSize: '13px',
+            }}
+          >
+            <thead>
+              <tr style={{ backgroundColor: '#f1f5f9' }}>
+                {[
+                  'হিসাবের নাম',
+                  'এযাবত কাল হিসাব খোলার সংখ্যা',
+                  'লিংক শাখায় প্রেরিত হিসাব সংখ্যা',
+                  'আউটলেটে বিদ্যমান হিসাব সংখ্যা',
+                  'BAMLCO কর্তৃক স্বাক্ষরিত ফরম সংখ্যা (লিংক শাখায় পাঠানো ফর্মে)',
+                  'BAMLCO কর্তৃক স্বাক্ষর বিহীন ফরম সংখ্যা (লিংক শাখায় পাঠানো ফর্মে)',
+                  'শাখা ব্যবস্থাপক কর্তৃক স্বাক্ষরিত ফরম সংখ্যা',
+                  'শাখা ব্যবস্থাপক কর্তৃক স্বাক্ষর বিহীন ফরম সংখ্যা',
+                ].map((h) => (
+                  <th
+                    key={h}
+                    style={{
+                      border: '1px solid #0f172a',
+                      padding: '8px 6px',
+                      textAlign: 'center',
+                      fontWeight: 700,
+                      verticalAlign: 'middle',
+                    }}
+                  >
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {summaryData.rows.map((r) => (
+                <tr key={r.key}>
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 10px', fontWeight: 600 }}>
+                    {r.label}
+                  </td>
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 6px', textAlign: 'center' }}>
+                    {r.totalOpened}
+                  </td>
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 6px', textAlign: 'center' }}>
+                    {r.sentToBranch}
+                  </td>
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 6px', textAlign: 'center' }}>
+                    {r.retainedInOutlet}
+                  </td>
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 6px' }} />
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 6px' }} />
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 6px' }} />
+                  <td style={{ border: '1px solid #0f172a', padding: '7px 6px' }} />
+                </tr>
+              ))}
+              <tr style={{ backgroundColor: '#f8fafc', fontWeight: 700 }}>
+                <td style={{ border: '1px solid #0f172a', padding: '8px 10px' }}>মোট</td>
+                <td style={{ border: '1px solid #0f172a', padding: '8px 6px', textAlign: 'center' }}>
+                  {summaryData.totals.totalOpened}
+                </td>
+                <td style={{ border: '1px solid #0f172a', padding: '8px 6px', textAlign: 'center' }}>
+                  {summaryData.totals.sentToBranch}
+                </td>
+                <td style={{ border: '1px solid #0f172a', padding: '8px 6px', textAlign: 'center' }}>
+                  {summaryData.totals.retainedInOutlet}
+                </td>
+                <td style={{ border: '1px solid #0f172a', padding: '8px 6px' }} />
+                <td style={{ border: '1px solid #0f172a', padding: '8px 6px' }} />
+                <td style={{ border: '1px solid #0f172a', padding: '8px 6px' }} />
+                <td style={{ border: '1px solid #0f172a', padding: '8px 6px' }} />
+              </tr>
+            </tbody>
+          </table>
+          {activeBatch?.id && (
+            <div style={{ textAlign: 'right', fontSize: '10px', color: '#64748b', marginTop: '12px' }}>
+              Batch ID: {activeBatch.id}
+            </div>
+          )}
+        </div>
+        )}
+
+        {/* Report 02 Portrait A4 Pages (matches PDF verbatim; jsPDF applies exact 0.5in margins) */}
+        {(pdfMountMode === 'both' || pdfMountMode === 'detailed') && (() => {
+          let runningSerial = 0;
+          return detailedPdfPages.map((pageItems, pIdx) => {
+            const isLastPage = pIdx === detailedPdfPages.length - 1;
+            const startSerial = runningSerial;
+            runningSerial += pageItems.length;
+            return (
+              <div
+                key={`pdf-page-${pIdx}`}
+                ref={(el) => {
+                  detailedPdfPageRefs.current[pIdx] = el;
+                }}
+                style={{
+                  width: '720px',
+                  minHeight: '1020px',
+                  backgroundColor: '#ffffff',
+                  color: '#0f172a',
+                  padding: '0px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  ...BENGALI_FONT_STYLE,
+                }}
+              >
+                <div>
+                  <div style={{ textAlign: 'center', lineHeight: 1.25 }}>
+                    <div style={{ fontSize: '21px', fontWeight: 700 }}>{FIXED_BANK_NAME_BN}</div>
+                    <div style={{ fontSize: '16px', fontWeight: 700, marginTop: '2px' }}>
+                      {FIXED_OUTLET_NAME_BN}
+                    </div>
+                  </div>
+
+                  <div style={{ textAlign: 'right', fontSize: '13px', marginTop: '8px', marginBottom: '4px' }}>
+                    তারিখঃ {generatedDateBn}
+                  </div>
+
+                  <div style={{ textAlign: 'left', fontSize: '13px', lineHeight: 1.4, marginBottom: '12px' }}>
+                    <div>{REPORT_02_MANAGER_LINE}</div>
+                    <div>{FIXED_OUTLET_NAME_BN}</div>
+                    <div>{REPORT_02_SUBJECT_LINE}</div>
+                  </div>
+
+                  <table
+                    style={{
+                      width: '100%',
+                      borderCollapse: 'collapse',
+                      border: '1px solid #0f172a',
+                      fontSize: '12.5px',
+                    }}
+                  >
+                    <thead>
+                      <tr>
+                        <th style={{ border: '1px solid #0f172a', padding: '7px 5px', width: '62px', textAlign: 'center', fontWeight: 700 }}>
+                          ক্রমিক নং
+                        </th>
+                        <th style={{ border: '1px solid #0f172a', padding: '7px 5px', width: '88px', textAlign: 'center', fontWeight: 700 }}>
+                          ক্রমিক নং
+                          <br />
+                          (সফটওয়্যার)
+                        </th>
+                        <th style={{ border: '1px solid #0f172a', padding: '7px 5px', width: '150px', textAlign: 'center', fontWeight: 700 }}>
+                          হিসাব নম্বর
+                        </th>
+                        <th style={{ border: '1px solid #0f172a', padding: '7px 8px', textAlign: 'center', fontWeight: 700 }}>
+                          গ্রাহকের নাম
+                        </th>
+                        <th style={{ border: '1px solid #0f172a', padding: '7px 5px', width: '125px', textAlign: 'center', fontWeight: 700 }}>
+                          {REPORT_02_TYPE_HEADER}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pageItems.map((acc, idx) => (
+                        <tr key={acc.accountNo}>
+                          <td style={{ border: '1px solid #0f172a', padding: '4px 4px', textAlign: 'center' }}>
+                            {startSerial + idx + 1}
+                          </td>
+                          <td style={{ border: '1px solid #0f172a', padding: '4px 4px', textAlign: 'center' }}>
+                            {acc.slNo || '—'}
+                          </td>
+                          <td style={{ border: '1px solid #0f172a', padding: '4px 6px', textAlign: 'center' }}>
+                            {acc.accountNo}
+                          </td>
+                          <td style={{ border: '1px solid #0f172a', padding: '4px 8px', textAlign: 'left' }}>
+                            {acc.accountName}
+                          </td>
+                          <td style={{ border: '1px solid #0f172a', padding: '4px 4px', textAlign: 'center' }}>
+                            {getDetailedAccountTypeLabel(acc.category, acc.productName)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  {isLastPage && (
+                    <div style={{ marginTop: '34px' }}>
+                      <div style={{ paddingLeft: '54px', fontSize: '12.5px', textAlign: 'left' }}>
+                        {REPORT_02_FOOTER_LINE}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {isLastPage && (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(4, 1fr)',
+                      gap: '12px',
+                      marginTop: '72px',
+                      marginBottom: '12px',
+                      textAlign: 'center',
+                      fontSize: '12px',
+                    }}
+                  >
+                    {REPORT_02_SIGNATURES.map((sig) => (
+                      <div key={sig} style={{ whiteSpace: 'nowrap' }}>
+                        {sig}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          });
+        })()}
+      </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,270 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: 'SolaimanLipi';
+  src: url('/fonts/SolaimanLipi.woff') format('woff'),
+       url('/fonts/SolaimanLipi.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'SolaimanLipi';
+  src: url('/fonts/SolaimanLipi.woff') format('woff'),
+       url('/fonts/SolaimanLipi.ttf') format('truetype');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'SolaimanLipi';
+  src: url('/fonts/SolaimanLipi.woff') format('woff'),
+       url('/fonts/SolaimanLipi.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'SolaimanLipi';
+  src: url('/fonts/SolaimanLipi.woff') format('woff'),
+       url('/fonts/SolaimanLipi.ttf') format('truetype');
+  font-weight: 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@layer base {
+  html {
+    font-size: 15px;
+  }
+
+  @media (min-width: 640px) {
+    html {
+      font-size: 16px;
+    }
+  }
+
+  html,
+  body,
+  input,
+  button,
+  select,
+  textarea,
+  table,
+  th,
+  td {
+    font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'SolaimanLipi', sans-serif;
+  }
+
+  body {
+    background-color: #F8FAFC;
+    color: #0F172A;
+    margin: 0;
+    padding: 0;
+    line-height: 1.5;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --app-header-height: 64px;
+  --app-bottom-nav-height: 70px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px), var(--safe-bottom, 0px));
+}
+
+.pt-safe {
+  padding-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px), var(--safe-top, 0px));
+}
+
+.pt-safe-header {
+  padding-top: calc(max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px), var(--safe-top, 0px)) + 10px);
+}
+
+.pb-safe-nav {
+  padding-bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px), var(--safe-bottom, 0px)) + 6px);
+}
+
+.pt-safe-toast {
+  padding-top: calc(max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px), var(--safe-top, 0px)) + 12px);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+@keyframes splash-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes splash-dot-pulse {
+  0%, 80%, 100% {
+    opacity: 0.28;
+    transform: scale(0.9);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+.animate-splash-orbit {
+  animation: splash-orbit 1.8s linear infinite;
+}
+
+.animate-splash-dot-1 {
+  animation: splash-dot-pulse 1.35s ease-in-out infinite;
+}
+
+.animate-splash-dot-2 {
+  animation: splash-dot-pulse 1.35s ease-in-out 0.22s infinite;
+}
+
+.animate-splash-dot-3 {
+  animation: splash-dot-pulse 1.35s ease-in-out 0.44s infinite;
+}
+
+@keyframes fab-pulse-ring {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+@keyframes fab-phone-wiggle {
+  0%, 76%, 100% {
+    transform: rotate(0deg) scale(1);
+  }
+  80% {
+    transform: rotate(-14deg) scale(1.06);
+  }
+  84% {
+    transform: rotate(14deg) scale(1.06);
+  }
+  88% {
+    transform: rotate(-10deg) scale(1.04);
+  }
+  92% {
+    transform: rotate(10deg) scale(1.04);
+  }
+  96% {
+    transform: rotate(-4deg) scale(1.01);
+  }
+}
+
+@keyframes call-avatar-ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+.animate-fab-pulse-ring {
+  animation: fab-pulse-ring 2.4s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+}
+
+.animate-fab-phone-wiggle {
+  animation: fab-phone-wiggle 3.8s ease-in-out infinite;
+}
+
+.animate-call-ripple-1 {
+  animation: call-avatar-ripple 2s ease-out infinite;
+}
+
+.animate-call-ripple-2 {
+  animation: call-avatar-ripple 2s ease-out 0.65s infinite;
+}
+
+.print-only {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  header,
+  nav,
+  aside,
+  .no-print {
+    display: none !important;
+  }
+
+  html {
+    font-size: 13px !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+  }
+
+  table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tfoot {
+    display: table-row-group;
+  }
+
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+}
+
+

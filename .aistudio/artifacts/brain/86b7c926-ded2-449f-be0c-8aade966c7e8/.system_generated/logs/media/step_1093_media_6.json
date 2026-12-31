@@ -1,0 +1,461 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Application user profile with role and shop assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 150 },
+        "authEmail": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "role": { "type": "string", "enum": ["super_admin", "tarek", "shopkeeper"] },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "inviteId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "email", "phone", "role", "shopId", "status", "createdAt", "updatedAt"]
+    },
+    "UserInvite": {
+      "title": "UserInvite",
+      "description": "Pre-authorized user invitation created by Super Admin for role assignment.",
+      "type": "object",
+      "properties": {
+        "inviteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "role": { "type": "string", "enum": ["tarek", "shopkeeper"] },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "claimed", "revoked"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteId", "name", "email", "phone", "role", "shopId", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Shop": {
+      "title": "Shop",
+      "description": "A shop managed in the multi-shop ledger.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "shopkeeperUid": { "type": "string", "maxLength": 128 },
+        "shopkeeperName": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["shopId", "shopName", "shopkeeperUid", "shopkeeperName", "phone", "status", "notes", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Finalized financial transaction sent for a shop.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerNumber": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "paymentMethod": { "type": "string", "enum": ["bkash", "nagad", "other"] },
+        "amount": { "type": "number" },
+        "senderNumber": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "senderSplits": { "type": "array", "description": "Optional list of multiple sender numbers and individual amounts (max 10)." },
+        "trxId": { "type": "string", "maxLength": 64 },
+        "transactionDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "transactionTime": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "status": { "type": "string", "enum": ["approved", "cancelled"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "approvedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceRequestId": { "type": "string", "maxLength": 128 },
+        "cancelReason": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "transactionId", "shopId", "shopName", "customerNumber", "paymentMethod",
+        "amount", "senderNumber", "trxId", "transactionDate", "transactionTime",
+        "status", "createdBy", "createdByName", "approvedBy", "sourceRequestId",
+        "cancelReason", "notes", "createdAt", "updatedAt"
+      ]
+    },
+    "CashReceipt": {
+      "title": "CashReceipt",
+      "description": "Cash settlement received from a shopkeeper.",
+      "type": "object",
+      "properties": {
+        "receiptId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "amount": { "type": "number" },
+        "receivedBy": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "receiptDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "receiptTime": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["valid", "cancelled"] },
+        "cancelReason": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "receiptId", "shopId", "shopName", "amount", "receivedBy",
+        "receiptDate", "receiptTime", "createdBy", "status", "cancelReason",
+        "notes", "createdAt", "updatedAt"
+      ]
+    },
+    "TransactionRequest": {
+      "title": "TransactionRequest",
+      "description": "Transaction request submitted by a shopkeeper awaiting Super Admin review.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "submittedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "submittedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerNumber": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "paymentMethod": { "type": "string", "enum": ["bkash", "nagad", "other"] },
+        "amount": { "type": "number" },
+        "senderNumber": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "senderSplits": { "type": "array", "description": "Optional list of multiple sender numbers and individual amounts (max 10)." },
+        "trxId": { "type": "string", "maxLength": 64 },
+        "transactionDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "transactionTime": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "reviewNote": { "type": "string", "maxLength": 300 },
+        "approvedTransactionId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requestId", "shopId", "shopName", "submittedBy", "submittedByName",
+        "customerNumber", "paymentMethod", "amount", "senderNumber", "trxId",
+        "transactionDate", "transactionTime", "status", "notes", "reviewedBy",
+        "reviewNote", "approvedTransactionId", "createdAt", "updatedAt"
+      ]
+    },
+    "DispatchRequest": {
+      "title": "DispatchRequest",
+      "description": "Payment dispatch request created by Admin or Super Admin, forwarded to a shopkeeper, fulfilled with sender number, and approved into a finalized transaction.",
+      "type": "object",
+      "properties": {
+        "dispatchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "customerNumber": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["bkash", "nagad", "other"] },
+        "senderNumber": { "type": "string", "maxLength": 30 },
+        "senderSplits": { "type": "array", "description": "Optional list of multiple sender numbers and individual amounts (max 10)." },
+        "status": { "type": "string", "enum": ["pending_forward", "forwarded", "submitted", "approved", "rejected"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdByRole": { "type": "string", "enum": ["tarek", "super_admin"] },
+        "forwardedBy": { "type": "string", "maxLength": 128 },
+        "submittedBy": { "type": "string", "maxLength": 128 },
+        "submittedByName": { "type": "string", "maxLength": 100 },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "approvedTransactionId": { "type": "string", "maxLength": 128 },
+        "adminNotifiedRead": { "type": "boolean" },
+        "requestDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "requestTime": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "dispatchId", "shopId", "shopName", "customerNumber", "amount",
+        "paymentMethod", "senderNumber", "status", "createdBy", "createdByName",
+        "createdByRole", "forwardedBy", "submittedBy", "submittedByName",
+        "approvedBy", "approvedTransactionId", "adminNotifiedRead",
+        "requestDate", "requestTime", "createdAt", "updatedAt"
+      ]
+    },
+    "PaymentSubmission": {
+      "title": "PaymentSubmission",
+      "description": "Optional payment information submitted by Agent Tarek.",
+      "type": "object",
+      "properties": {
+        "submissionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "submittedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "submittedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "paymentNumber": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["bkash", "nagad", "other"] },
+        "trxId": { "type": "string", "maxLength": 64 },
+        "paymentDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "paymentTime": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "verified", "rejected"] },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "submissionId", "shopId", "shopName", "submittedBy", "submittedByName",
+        "paymentNumber", "amount", "paymentMethod", "trxId", "paymentDate",
+        "paymentTime", "notes", "status", "reviewedBy", "reviewNote", "createdAt", "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable audit trail record of critical financial and administrative actions.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "recordId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "oldData": { "type": "object" },
+        "newData": { "type": "object" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string", "maxLength": 300 }
+      },
+      "required": ["logId", "userId", "userName", "action", "shopId", "recordId", "timestamp", "reason"]
+    },
+    "TrxRef": {
+      "title": "TrxRef",
+      "description": "Uniqueness lock document for non-empty Transaction IDs.",
+      "type": "object",
+      "properties": {
+        "trxId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["trxId", "transactionId", "createdBy", "createdAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global application permission and workflow settings managed by Super Admin.",
+      "type": "object",
+      "properties": {
+        "allowShopkeeperCashView": { "type": "boolean" },
+        "allowTarekEditTransactions": { "type": "boolean" },
+        "requireTrxId": { "type": "boolean" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["allowShopkeeperCashView", "allowTarekEditTransactions", "requireTrxId", "updatedBy", "updatedAt"]
+    },
+    "ContactProfile": {
+      "title": "ContactProfile",
+      "description": "Directory card with name, phone, role, shop, and online presence for in-app calling and chat.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "role": { "type": "string", "enum": ["super_admin", "tarek", "shopkeeper"] },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "onlineAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "phone", "role", "shopId", "shopName", "status", "onlineAt", "updatedAt"]
+    },
+    "DeviceToken": {
+      "title": "DeviceToken",
+      "description": "Private FCM push notification token per user for Android background call wakeups.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fcmToken": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "platform": { "type": "string", "enum": ["android", "ios", "web"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fcmToken", "platform", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "1-on-1 real-time text message, voice note, or call log entry between app users.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "threadId": { "type": "string", "minLength": 3, "maxLength": 260 },
+        "participants": { "type": "array" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "receiverUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["text", "voice", "call_log"] },
+        "text": { "type": "string", "maxLength": 1000 },
+        "audioData": { "type": "string", "maxLength": 750000 },
+        "audioMime": { "type": "string", "maxLength": 64 },
+        "audioDurationSec": { "type": "number" },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "messageId", "threadId", "participants", "senderUid", "senderName",
+        "receiverUid", "type", "text", "audioData", "audioMime", "audioDurationSec",
+        "read", "createdAt", "updatedAt"
+      ]
+    },
+    "VoiceCall": {
+      "title": "VoiceCall",
+      "description": "WebRTC peer-to-peer voice call signaling session between two users.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participants": { "type": "array" },
+        "callerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "callerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "callerPhone": { "type": "string", "maxLength": 30 },
+        "callerRole": { "type": "string", "enum": ["super_admin", "tarek", "shopkeeper"] },
+        "calleeUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "calleeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "calleePhone": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "enum": ["ringing", "answered", "ended", "rejected", "missed"] },
+        "offerSdp": { "type": "string", "maxLength": 30000 },
+        "answerSdp": { "type": "string", "maxLength": 30000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "callId", "participants", "callerUid", "callerName", "callerPhone", "callerRole",
+        "calleeUid", "calleeName", "calleePhone", "status", "offerSdp", "answerSdp",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "IceCandidate": {
+      "title": "IceCandidate",
+      "description": "WebRTC ICE candidate exchanged between caller and callee.",
+      "type": "object",
+      "properties": {
+        "candidateId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participants": { "type": "array" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "candidate": { "type": "string", "maxLength": 2000 },
+        "sdpMid": { "type": "string", "maxLength": 64 },
+        "sdpMLineIndex": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["candidateId", "participants", "senderUid", "candidate", "sdpMid", "sdpMLineIndex", "createdAt"]
+    },
+    "UserNotificationSignal": {
+      "title": "UserNotificationSignal",
+      "description": "Compact single-document real-time alert inbox per user for native Android background call, chat, and request notifications.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["incoming_call", "chat_message", "transaction_request", "dispatch_request"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "body": { "type": "string", "maxLength": 400 },
+        "callId": { "type": "string", "maxLength": 128 },
+        "callerName": { "type": "string", "maxLength": 100 },
+        "callerPhone": { "type": "string", "maxLength": 30 },
+        "targetPage": { "type": "string", "enum": ["dashboard", "requests", "transactions"] },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "eventId", "type", "title", "body", "callId", "callerName", "callerPhone", "targetPage", "senderUid", "updatedAt"]
+    },
+    "PhoneLoginMap": {
+      "title": "PhoneLoginMap",
+      "description": "Maps a user's normalized mobile number to their Firebase Auth login email so phone number changes immediately work for login.",
+      "type": "object",
+      "properties": {
+        "phoneKey": { "type": "string", "minLength": 6, "maxLength": 20, "pattern": "^[0-9]{6,20}$" },
+        "loginId": { "type": "string", "minLength": 3, "maxLength": 150 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phoneKey", "loginId", "uid", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profiles and RBAC role/shop assignments."
+    },
+    "/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/UserInvite" },
+      "description": "Pre-authorized user invitations created by Super Admin."
+    },
+    "/shops/{shopId}": {
+      "schema": { "$ref": "#/entities/Shop" },
+      "description": "Multi-shop registry."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Finalized financial transactions."
+    },
+    "/cash_receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/CashReceipt" },
+      "description": "Cash settlements received from shopkeepers."
+    },
+    "/transaction_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/TransactionRequest" },
+      "description": "Shopkeeper transaction requests."
+    },
+    "/dispatch_requests/{dispatchId}": {
+      "schema": { "$ref": "#/entities/DispatchRequest" },
+      "description": "Admin/Super Admin payment dispatch requests forwarded to shopkeepers and approved by Super Admin."
+    },
+    "/payment_submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/PaymentSubmission" },
+      "description": "Optional payment submissions by Agent Tarek."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable audit log entries."
+    },
+    "/trx_refs/{trxKey}": {
+      "schema": { "$ref": "#/entities/TrxRef" },
+      "description": "Database-level uniqueness guard for payment provider TrxIDs."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Application-wide permission and behavior settings."
+    },
+    "/contact_directory/{contactUid}": {
+      "schema": { "$ref": "#/entities/ContactProfile" },
+      "description": "Active user contact cards and online presence for calling and messaging."
+    },
+    "/device_tokens/{tokenUid}": {
+      "schema": { "$ref": "#/entities/DeviceToken" },
+      "description": "Private FCM device push tokens for background call ring wakeup."
+    },
+    "/chat_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Real-time 1-on-1 text messages, voice notes, and call history."
+    },
+    "/voice_calls/{callId}": {
+      "schema": { "$ref": "#/entities/VoiceCall" },
+      "description": "Real-time WebRTC voice call sessions."
+    },
+    "/voice_calls/{callId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidate" },
+      "description": "WebRTC ICE candidates for an active voice call."
+    },
+    "/user_notifications/{targetUid}": {
+      "schema": { "$ref": "#/entities/UserNotificationSignal" },
+      "description": "Single-document alert inbox per user for native Android background notification delivery."
+    },
+    "/phone_login_map/{phoneKey}": {
+      "schema": { "$ref": "#/entities/PhoneLoginMap" },
+      "description": "Exact-key phone number to Firebase Auth login email routing map."
+    }
+  }
+}

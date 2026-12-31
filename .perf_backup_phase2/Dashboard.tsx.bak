@@ -1,0 +1,170 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { collection, getDocs } from 'firebase/firestore';
+import { db } from './firebase';
+import { useAuth } from './AuthContext';
+import { useApp } from './App';
+import { formatCurrency } from './lib/utils';
+import { useNavigate } from 'react-router-dom';
+import { Landmark } from 'lucide-react';
+import { EmployeeTable } from './Employee';
+
+export const Dashboard = () => {
+  const { role, appSettings, loading: authLoading } = useAuth();
+  const { t, language } = useApp();
+  const navigate = useNavigate();
+  const [loading, setLoading] = useState(true);
+  const [transactions, setTransactions] = useState<any[]>([]);
+  const [employees, setEmployees] = useState<any[]>([]);
+
+  useEffect(() => {
+    if (authLoading) return;
+    if (!role) {
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const loadDashboard = async () => {
+      setLoading(true);
+      try {
+        const txPromise = getDocs(collection(db, 'transactions'));
+        const empPromise = role === 'director' ? getDocs(collection(db, 'employees')) : Promise.resolve(null);
+        const [txSnap, empSnap] = await Promise.all([txPromise, empPromise]);
+        if (cancelled) return;
+
+        setTransactions(txSnap.docs.map((d) => d.data()));
+        if (empSnap) {
+          setEmployees(empSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        }
+      } catch (error) {
+        console.error('Error loading dashboard:', error);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    loadDashboard();
+    return () => {
+      cancelled = true;
+    };
+  }, [role, authLoading]);
+
+  const totalBalance = useMemo(() => {
+    let totalReceive = 0;
+    let totalPayment = 0;
+    let totalExpense = 0;
+    for (const tx of transactions) {
+      const amount = parseFloat(tx.amount) || 0;
+      if (tx.type === 'Receive' || tx.type === 'Cash Receive' || tx.type === 'Profit') totalReceive += amount;
+      else if (tx.type === 'Payment' || tx.type === 'Cash Payment') totalPayment += amount;
+      else if (tx.type === 'Expense') totalExpense += amount;
+    }
+    return totalReceive - totalPayment - totalExpense;
+  }, [transactions]);
+
+  const sortedEmployees = useMemo(() => {
+    const getPriority = (d: string) => {
+      if (d === 'Outlet Manager') return 1;
+      if (d === 'Operation Manager') return 2;
+      if (d === 'Teller') return 3;
+      return 4;
+    };
+    return [...employees].sort((a: any, b: any) => {
+      const diff = getPriority(a.designation) - getPriority(b.designation);
+      if (diff !== 0) return diff;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+  }, [employees]);
+
+  if (!role && !authLoading) {
+    return (
+      <div className="flex flex-col items-center justify-center h-[60vh] text-center px-4">
+        <div className="bg-white p-8 rounded-3xl shadow-sm border border-slate-100 max-w-md w-full">
+          <div className="w-12 h-12 border-4 border-emerald-600 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+          <p className="text-slate-600 font-bold">{t('loading')}</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="max-w-7xl mx-auto space-y-8 pb-24 px-4">
+      {(role === 'admin' || role === 'super_admin' || role === 'director') && (
+        <>
+          <div className="text-center space-y-1 py-4">
+            <h1 className="text-xl sm:text-2xl font-black leading-tight animate-color-run">
+              {appSettings?.companyName || 'Al-Arafah Islami Bank PLC'}
+            </h1>
+            <h2 className="text-lg font-black animate-color-run">
+              {appSettings?.appName || 'SPS Bazar Outlet'}
+            </h2>
+            <p className="text-xs font-bold uppercase tracking-widest animate-color-run whitespace-pre-wrap">
+              {appSettings?.companyAddress || `Kayaria Lanch Ghat, Kayaria, \n Kalkini, Madaripur.`}
+            </p>
+          </div>
+
+          <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 shadow-sm">
+            <div className="flex flex-col md:flex-row items-center justify-between gap-6">
+              <div className="flex items-center gap-4">
+                <div className="p-4 bg-emerald-100 text-emerald-600 rounded-2xl">
+                  <Landmark size={32} />
+                </div>
+                <div>
+                  <p className="text-sm font-black text-slate-400 uppercase tracking-widest">{t('totalBalance')}</p>
+                  <h3 className="text-4xl font-black text-slate-800">
+                    {loading ? '...' : formatCurrency(totalBalance, language)}
+                  </h3>
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      {role === 'director' && (
+        <div className="space-y-4">
+          <div className="flex items-center gap-3 ml-2">
+            <div className="w-2 h-8 bg-purple-500 rounded-full" />
+            <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight">
+              {t('employeeList')}
+            </h3>
+          </div>
+          <EmployeeTable employees={sortedEmployees} role={role} t={t} />
+        </div>
+      )}
+
+      {(role === 'admin' || role === 'super_admin') && (
+        <div className="space-y-4">
+          <div className="flex items-center gap-3 ml-2">
+            <div className="w-2 h-8 bg-indigo-500 rounded-full" />
+            <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight">
+              {t('quickActions')}
+            </h3>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <button
+              onClick={() => navigate('/transactions', { state: { category: 'cash_closing' } })}
+              className="p-6 bg-slate-900 text-white rounded-[2rem] font-black flex items-center justify-center hover:bg-black transition-colors shadow-sm"
+            >
+              <span>{t('cashManagement')}</span>
+            </button>
+
+            <button
+              onClick={() => navigate('/transactions', { state: { category: 'general', subType: 'receive' } })}
+              className="p-6 bg-emerald-600 text-white rounded-[2rem] font-black flex items-center justify-center hover:bg-emerald-700 transition-colors shadow-sm"
+            >
+              <span>{t('receivePayment')}</span>
+            </button>
+
+            <button
+              onClick={() => navigate('/cash-closing')}
+              className="p-6 bg-indigo-600 text-white rounded-[2rem] font-black flex items-center justify-center hover:bg-indigo-700 transition-colors shadow-sm"
+            >
+              <span>{t('cashClosingPage')}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "Tarek Hisab",
+  "description": "বহু-দোকান লেনদেন, ক্যাশ জমা, ডিউ এবং অনুরোধ ব্যবস্থাপনার সম্পূর্ণ আর্থিক ওয়েব অ্যাপ্লিকেশন।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

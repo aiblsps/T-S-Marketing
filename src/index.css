@@ -1,0 +1,160 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: 'SolaimanLipi';
+  src: url('/fonts/solaimanlipi-normal.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'SolaimanLipi';
+  src: url('/fonts/solaimanlipi-bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@layer utilities {
+  .animate-color-run {
+    background: linear-gradient(
+      to right,
+      #10b981,
+      #2563eb,
+      #059669
+    );
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  @media print {
+    .animate-color-run {
+      -webkit-text-fill-color: #000000 !important;
+      color: #000000 !important;
+      background: none !important;
+    }
+  }
+}
+
+@layer utilities {
+  .no-print {
+    @media print {
+      display: none !important;
+    }
+  }
+}
+
+.routing-print-sheet {
+  display: none;
+}
+
+/* Hide scrollbars visually across the entire app while keeping scrolling fully functional */
+*,
+*::before,
+*::after {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+*::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.overflow-x-auto {
+  -webkit-overflow-scrolling: touch;
+}
+
+.table-dragging,
+.table-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 0.5in;
+}
+
+@page portraitA4 {
+  size: A4 portrait;
+  margin: 0.35in 0.4in;
+}
+
+@page landscapeA4 {
+  size: A4 landscape;
+  margin: 0.5in;
+}
+
+@page routingPortrait {
+  size: A4 portrait;
+  margin: 0.5in 1in 1in 1in;
+}
+
+@media print {
+  html, body, #root {
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    text-rendering: geometricPrecision;
+    -webkit-font-smoothing: antialiased;
+  }
+  .print-page-landscape {
+    page: landscapeA4;
+    overflow: visible !important;
+  }
+  .print-page-portrait {
+    overflow: visible !important;
+  }
+  .print-page-routing,
+  .routing-print-sheet {
+    display: block !important;
+    position: static !important;
+    visibility: visible !important;
+    overflow: visible !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .print-break-after {
+    break-after: page !important;
+    page-break-after: always !important;
+  }
+  table {
+    break-inside: auto;
+  }
+  thead {
+    display: table-header-group !important;
+  }
+  tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  aside, header, nav, .sidebar, .mobile-header, .no-print, button:not(.print-only), .no-print-wrapper {
+    display: none !important;
+  }
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .print-header {
+    display: block !important;
+  }
+  body {
+    background: white !important;
+  }
+}
+

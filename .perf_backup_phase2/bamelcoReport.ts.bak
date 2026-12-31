@@ -1,0 +1,1127 @@
+import {
+  collection,
+  doc,
+  getDocs,
+  serverTimestamp,
+  setDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { db } from '../firebase';
+import { getLocalDateString } from './utils';
+import {
+  type BamelcoStatus,
+  displayToIsoDate,
+  normalizeBamelcoStatus,
+  getLocalTimeString,
+} from './bamelco';
+import type { AccountCategory } from '../AddAccount';
+
+export const FIXED_BANK_NAME_BN = 'আল-আরাফা ইসলামি ব্যাংক পিএলসি';
+export const FIXED_OUTLET_NAME_BN = 'এসপিএস বাজার আউটলেট';
+export const REPORT_01_TITLE = 'শাখা বামেলকো';
+export const REPORT_02_TITLE = 'শাখায় পাঠানো ফরমের বিস্তারিত তালিকা';
+export const REPORT_02_MANAGER_LINE = 'আউটলেট ম্যানেজার/অপারেসন ম্যানেজার';
+export const REPORT_02_SUBJECT_LINE = 'বিষয়ঃ আপনাদের প্রেরিত ফরম স্বক্ষর ও সংক্ষণ প্রসঙ্গে।';
+export const REPORT_02_TYPE_HEADER = 'হিসাবের ধরন';
+export const REPORT_02_FOOTER_LINE =
+  'আপনাদের প্রেরিত উপরোক্ত ফরম বামেলকো ও শাখা ব্যবস্থাপক কর্তৃক স্বাক্ষর ও সংরক্ষিত হয়েছে।';
+export const REPORT_02_SIGNATURES = [
+  'ফরম প্রদানকারির স্বাক্ষর',
+  'ফরম গ্রহনকারির স্বাক্ষর',
+  'শাখা কর্মকর্তার স্বাক্ষর',
+  'শাখা ব্যবস্থাপকের স্বাক্ষর',
+];
+
+export const SUMMARY_ROW_KEYS = [
+  'current',
+  'snd',
+  'savings_student',
+  'savings_misc',
+  'itd',
+  'mtdr',
+] as const;
+
+export type SummaryRowKey = (typeof SUMMARY_ROW_KEYS)[number];
+
+export const SUMMARY_ROW_LABELS: Record<SummaryRowKey, string> = {
+  current: 'চলতি',
+  snd: 'এসএনডি',
+  savings_student: 'সঞ্চয়ী(স্টুডেন্ট)',
+  savings_misc: 'সঞ্চয়ী (বিবিধ)',
+  itd: 'আইটিডি',
+  mtdr: 'এমটিডিআর',
+};
+
+/**
+ * Exact Deposit product order extracted from public/assets/aistudio/MSD-1_41bcdd71.pdf
+ * (Page 1 → Page 23). Any additional Deposit products appear after these in natural order.
+ */
+export const PDF_DEPOSIT_PRODUCT_ORDER = [
+  'AL-WADEAH CURRENT DEPOSIT (AGB)',
+  'MSD MEMBERSHIP ACCOUNT (ARDP)',
+  'MUDARABA SAVINGS DEPOSIT (AGB)',
+  'MUDARABA SAVINGS DEPOSIT (STUDENT)',
+  'MUDARABA SHORT NOTICE DEPOSIT (AGB)',
+];
+
+export interface ReportAccountItem {
+  id: string;
+  slNo: number;
+  accountNo: string;
+  accountName: string;
+  mobileNo: string;
+  openDate: string;
+  openDateIso: string;
+  category: AccountCategory;
+  productName: string;
+  status: string;
+  bamelcoStatus?: BamelcoStatus;
+  archived: boolean;
+}
+
+export interface SummaryReportRow {
+  key: SummaryRowKey;
+  label: string;
+  totalOpened: number;
+  sentToBranch: number;
+  completedPreviously: number;
+  selectedInBatch: number;
+  retainedInOutlet: number;
+}
+
+export interface BamelcoReportBatchRecord {
+  id: string;
+  report_date: string;
+  report_date_bn: string;
+  outlet_name: string;
+  link_branch: string;
+  instruction_text: string;
+  total_pending: number;
+  total_selected: number;
+  total_retained: number;
+  selected_account_nos: string[];
+  selected_account_ids: string[];
+  summary_rows?: SummaryReportRow[];
+  summary_totals: {
+    totalOpened: number;
+    sentToBranch: number;
+    retainedInOutlet: number;
+  };
+  created_by: string;
+  created_at?: any;
+}
+
+export function normalizeProductKey(name: string): string {
+  return (name || '').trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+export function toBanglaDigits(input: string | number): string {
+  const map = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+  return String(input).replace(/\d/g, (d) => map[Number(d)]);
+}
+
+export function formatBengaliDate(date: Date = new Date()): string {
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(date.getFullYear());
+  return toBanglaDigits(`${dd}.${mm}.${yyyy}`);
+}
+
+export function formatStandardDate(date: Date = new Date()): string {
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(date.getFullYear());
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+export function generateReportBatchId(): string {
+  const now = new Date();
+  const datePart = getLocalDateString(now).replace(/-/g, '');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `BMLR-${datePart}-${hh}${mm}${ss}-${rand}`;
+}
+
+/**
+ * Parse numeric duration and unit from a product name (used for ITD/DPS & MTDR sorting).
+ * Unit rank: days = 0, months = 1, years = 2, unknown = 9.
+ */
+export function parseDurationInfo(productName: string): {
+  unitRank: number;
+  value: number;
+  label: string;
+} {
+  const raw = (productName || '').trim();
+  const match = raw.match(/(\d+)\s*(DAY|DAYS|MONTH|MONTHS|YEAR|YEARS|YR|YRS|MON|MOS)\b/i);
+  if (!match) {
+    return { unitRank: 9, value: Number.MAX_SAFE_INTEGER, label: '' };
+  }
+  const value = Number(match[1]);
+  const unitRaw = match[2].toLowerCase();
+
+  if (unitRaw.startsWith('day')) {
+    return {
+      unitRank: 0,
+      value,
+      label: value === 1 ? '1 Day' : `${value} Days`,
+    };
+  }
+  if (unitRaw.startsWith('mon')) {
+    return {
+      unitRank: 1,
+      value,
+      label: value === 1 ? '1 Month' : `${value} Months`,
+    };
+  }
+  if (unitRaw.startsWith('y')) {
+    return {
+      unitRank: 2,
+      value,
+      label: value === 1 ? '1 Year' : `${value} Years`,
+    };
+  }
+  return { unitRank: 9, value: Number.MAX_SAFE_INTEGER, label: '' };
+}
+
+export function extractProductDuration(category: string, productName: string): string {
+  const cat = (category || '').trim().toUpperCase();
+  if (cat === 'DEPOSIT') return '—';
+  const info = parseDurationInfo(productName);
+  return info.label || '—';
+}
+
+/**
+ * Concise account type label for Report 02 column:
+ * হিসাবের ধরন সঞ্চয়ী/চলতি/এসএনডি/এমটিডিআর/আইটিডি
+ */
+export function getDetailedAccountTypeLabel(category: string, productName: string): string {
+  const cat = (category || '').trim().toUpperCase();
+  const upper = normalizeProductKey(productName);
+
+  if (cat === 'DPS') {
+    return 'ITD';
+  }
+  if (cat === 'MTDR' || upper.includes('MTDR') || upper.includes('TERM DEPOSIT')) {
+    const info = parseDurationInfo(productName);
+    if (info.unitRank !== 9 && info.value !== Number.MAX_SAFE_INTEGER) {
+      const unitWord = info.unitRank === 0 ? 'Days' : info.unitRank === 1 ? 'Month' : 'Years';
+      return `MTDR ${info.value} ${unitWord}`;
+    }
+    return 'MTDR';
+  }
+  if (upper.includes('STUDENT')) return 'STUDENT';
+  if (upper.includes('SHORT NOTICE') || /\bSND\b/.test(upper)) return 'SND';
+  if (upper.includes('AL-WADEAH') || upper.includes('CURRENT DEPOSIT')) return 'CD';
+  return 'MSD';
+}
+
+function getDepositProductRank(productName: string): number {
+  const key = normalizeProductKey(productName);
+  const exactIdx = PDF_DEPOSIT_PRODUCT_ORDER.indexOf(key);
+  if (exactIdx !== -1) return exactIdx;
+
+  // Safe fuzzy match if PDF formatting differs by spacing or parenthesis casing
+  if (key.includes('AL-WADEAH') || key.includes('CURRENT DEPOSIT')) return 0;
+  if (key.includes('MEMBERSHIP')) return 1;
+  if (key.includes('MUDARABA SAVINGS DEPOSIT') && key.includes('STUDENT')) return 3;
+  if (key.includes('MUDARABA SAVINGS DEPOSIT')) return 2;
+  if (key.includes('SHORT NOTICE') || /\bSND\b/.test(key)) return 4;
+  return 100;
+}
+
+function getCategoryOrder(category: string): number {
+  const cat = (category || '').trim().toUpperCase();
+  if (cat === 'DEPOSIT') return 0;
+  if (cat === 'DPS' || cat === 'ITD') return 1;
+  if (cat === 'MTDR') return 2;
+  return 3;
+}
+
+/**
+ * Strict report sorting rules:
+ * 1. Category: Deposit → ITD (DPS) → MTDR
+ * 2. Deposit: exact original PDF product order, then DB product-wise slNo ascending
+ * 3. ITD (DPS): duration smallest → largest (2Y, 3Y, 5Y, 8Y, 10Y...), then slNo ascending
+ * 4. MTDR: Days → Months → Years (each ascending), then slNo ascending
+ */
+export function sortAccountsForBamelcoReport<T extends ReportAccountItem>(accounts: T[]): T[] {
+  return [...accounts].sort((a, b) => {
+    const catA = getCategoryOrder(a.category);
+    const catB = getCategoryOrder(b.category);
+    if (catA !== catB) return catA - catB;
+
+    if (catA === 0) {
+      // Deposit: exact PDF product order
+      const rankA = getDepositProductRank(a.productName);
+      const rankB = getDepositProductRank(b.productName);
+      if (rankA !== rankB) return rankA - rankB;
+      const prodCmp = normalizeProductKey(a.productName).localeCompare(normalizeProductKey(b.productName));
+      if (prodCmp !== 0) return prodCmp;
+    } else if (catA === 1) {
+      // ITD (DPS): duration smallest to largest (typically years)
+      const durA = parseDurationInfo(a.productName);
+      const durB = parseDurationInfo(b.productName);
+      if (durA.unitRank !== durB.unitRank) return durA.unitRank - durB.unitRank;
+      if (durA.value !== durB.value) return durA.value - durB.value;
+      const prodCmp = normalizeProductKey(a.productName).localeCompare(normalizeProductKey(b.productName));
+      if (prodCmp !== 0) return prodCmp;
+    } else if (catA === 2) {
+      // MTDR: Days first → Months → Years, ascending numeric duration
+      const durA = parseDurationInfo(a.productName);
+      const durB = parseDurationInfo(b.productName);
+      if (durA.unitRank !== durB.unitRank) return durA.unitRank - durB.unitRank;
+      if (durA.value !== durB.value) return durA.value - durB.value;
+      const prodCmp = normalizeProductKey(a.productName).localeCompare(normalizeProductKey(b.productName));
+      if (prodCmp !== 0) return prodCmp;
+    } else {
+      const prodCmp = normalizeProductKey(a.productName).localeCompare(normalizeProductKey(b.productName));
+      if (prodCmp !== 0) return prodCmp;
+    }
+
+    // DB product-wise serial number (ascending, never altered)
+    const slA = Number.isFinite(a.slNo) && a.slNo > 0 ? a.slNo : Number.MAX_SAFE_INTEGER;
+    const slB = Number.isFinite(b.slNo) && b.slNo > 0 ? b.slNo : Number.MAX_SAFE_INTEGER;
+    if (slA !== slB) return slA - slB;
+
+    return a.accountNo.localeCompare(b.accountNo);
+  });
+}
+
+/**
+ * Deduplicate accounts strictly by trimmed accountNo (keeping the first encountered).
+ */
+export function deduplicateByAccountNo<T extends { accountNo: string }>(accounts: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const acc of accounts) {
+    const key = (acc.accountNo || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(acc);
+  }
+  return out;
+}
+
+/**
+ * Classify an account into Report 01 Sheet 1 exact row categories.
+ */
+export function classifySummaryRow(category: string, productName: string): SummaryRowKey {
+  const cat = (category || '').trim().toUpperCase();
+  const upper = normalizeProductKey(productName);
+
+  if (cat === 'DPS' || cat === 'ITD') return 'itd';
+  if (cat === 'MTDR' || upper.includes('MTDR') || upper.includes('TERM DEPOSIT')) return 'mtdr';
+  if (upper.includes('AL-WADEAH') || upper.includes('CURRENT DEPOSIT')) return 'current';
+  if (upper.includes('SHORT NOTICE') || /\bSND\b/.test(upper)) return 'snd';
+  if (upper.includes('STUDENT')) return 'savings_student';
+  return 'savings_misc';
+}
+
+/**
+ * Compute real database counts for Report 01 (`শাখা বামেলকো`).
+ * Signature columns are NEVER fabricated; they remain unrecorded/blank.
+ */
+export function computeSummaryReportRows(
+  allActiveAccounts: ReportAccountItem[],
+  selectedAccountNos: Set<string>
+): {
+  rows: SummaryReportRow[];
+  totals: {
+    totalOpened: number;
+    sentToBranch: number;
+    completedPreviously: number;
+    selectedInBatch: number;
+    retainedInOutlet: number;
+  };
+} {
+  const dedupedActive = deduplicateByAccountNo(allActiveAccounts.filter((a) => !a.archived));
+
+  const buckets: Record<SummaryRowKey, SummaryReportRow> = {
+    current: { key: 'current', label: SUMMARY_ROW_LABELS.current, totalOpened: 0, sentToBranch: 0, completedPreviously: 0, selectedInBatch: 0, retainedInOutlet: 0 },
+    snd: { key: 'snd', label: SUMMARY_ROW_LABELS.snd, totalOpened: 0, sentToBranch: 0, completedPreviously: 0, selectedInBatch: 0, retainedInOutlet: 0 },
+    savings_student: { key: 'savings_student', label: SUMMARY_ROW_LABELS.savings_student, totalOpened: 0, sentToBranch: 0, completedPreviously: 0, selectedInBatch: 0, retainedInOutlet: 0 },
+    savings_misc: { key: 'savings_misc', label: SUMMARY_ROW_LABELS.savings_misc, totalOpened: 0, sentToBranch: 0, completedPreviously: 0, selectedInBatch: 0, retainedInOutlet: 0 },
+    itd: { key: 'itd', label: SUMMARY_ROW_LABELS.itd, totalOpened: 0, sentToBranch: 0, completedPreviously: 0, selectedInBatch: 0, retainedInOutlet: 0 },
+    mtdr: { key: 'mtdr', label: SUMMARY_ROW_LABELS.mtdr, totalOpened: 0, sentToBranch: 0, completedPreviously: 0, selectedInBatch: 0, retainedInOutlet: 0 },
+  };
+
+  for (const acc of dedupedActive) {
+    const key = classifySummaryRow(acc.category, acc.productName);
+    const row = buckets[key];
+    row.totalOpened += 1;
+
+    const status = normalizeBamelcoStatus(acc.bamelcoStatus);
+    if (status === 'COMPLETED') {
+      row.completedPreviously += 1;
+      row.sentToBranch += 1;
+    } else if (status === 'PENDING') {
+      if (selectedAccountNos.has(acc.accountNo)) {
+        row.selectedInBatch += 1;
+        row.sentToBranch += 1;
+      } else {
+        row.retainedInOutlet += 1;
+      }
+    } else {
+      // Legacy account without bamelcoStatus — count as retained in outlet
+      row.retainedInOutlet += 1;
+    }
+  }
+
+  const rows = SUMMARY_ROW_KEYS.map((k) => buckets[k]);
+  const totals = rows.reduce(
+    (acc, r) => ({
+      totalOpened: acc.totalOpened + r.totalOpened,
+      sentToBranch: acc.sentToBranch + r.sentToBranch,
+      completedPreviously: acc.completedPreviously + r.completedPreviously,
+      selectedInBatch: acc.selectedInBatch + r.selectedInBatch,
+      retainedInOutlet: acc.retainedInOutlet + r.retainedInOutlet,
+    }),
+    { totalOpened: 0, sentToBranch: 0, completedPreviously: 0, selectedInBatch: 0, retainedInOutlet: 0 }
+  );
+
+  return { rows, totals };
+}
+
+export function mapDocToReportAccount(d: any): ReportAccountItem {
+  const data = d.data() as any;
+  const openDate = String(data.openDate || '');
+  const validCategories: AccountCategory[] = ['Deposit', 'DPS', 'MTDR'];
+  return {
+    id: d.id,
+    slNo: Number(data.slNo || 0),
+    accountNo: String(data.accountNo || d.id).trim(),
+    accountName: String(data.accountName || ''),
+    mobileNo: String(data.mobileNo || ''),
+    openDate,
+    openDateIso: displayToIsoDate(openDate),
+    category: (validCategories.includes(data.category) ? data.category : 'Deposit') as AccountCategory,
+    productName: String(data.productName || ''),
+    status: String(data.status || 'ACTIVATED').toUpperCase(),
+    bamelcoStatus: normalizeBamelcoStatus(data.bamelcoStatus),
+    archived: Boolean(data.archived),
+  };
+}
+
+/**
+ * Atomically mark all checked/selected accounts as COMPLETED (with bamelco_status_history
+ * audit entries) AND save the report submission batch into bamelco_report_batches.
+ * Unchecked accounts remain PENDING untouched. Rejects duplicate account numbers.
+ */
+export async function createBamelcoReportBatch(params: {
+  selectedAccounts: ReportAccountItem[];
+  totalPending: number;
+  totalRetained: number;
+  linkBranch: string;
+  instructionText: string;
+  summaryRows: SummaryReportRow[];
+  summaryTotals: {
+    totalOpened: number;
+    sentToBranch: number;
+    retainedInOutlet: number;
+  };
+  createdBy: string;
+}): Promise<BamelcoReportBatchRecord> {
+  const uniqueSelected = deduplicateByAccountNo<ReportAccountItem>(params.selectedAccounts);
+  if (uniqueSelected.length === 0) {
+    throw new Error('Please select at least one pending account.');
+  }
+
+  const now = new Date();
+  const batchId = generateReportBatchId();
+  const reportDateIso = getLocalDateString(now);
+  const reportDateBn = formatBengaliDate(now);
+  const timeStr = getLocalTimeString(now);
+
+  const payload: BamelcoReportBatchRecord = {
+    id: batchId,
+    report_date: reportDateIso,
+    report_date_bn: reportDateBn,
+    outlet_name: FIXED_OUTLET_NAME_BN,
+    link_branch: (params.linkBranch || '').trim(),
+    instruction_text: (params.instructionText || '').trim(),
+    total_pending: params.totalPending,
+    total_selected: uniqueSelected.length,
+    total_retained: params.totalRetained,
+    selected_account_nos: uniqueSelected.map((a) => a.accountNo),
+    selected_account_ids: uniqueSelected.map((a) => a.id),
+    summary_rows: params.summaryRows,
+    summary_totals: params.summaryTotals,
+    created_by: params.createdBy,
+    created_at: serverTimestamp(),
+  };
+
+  // 2 ops per account (update outlet_accounts + create bamelco_status_history) => 180 accounts = 360 ops (< 500 limit)
+  const CHUNK_SIZE = 180;
+  for (let i = 0; i < uniqueSelected.length; i += CHUNK_SIZE) {
+    const chunk = uniqueSelected.slice(i, i + CHUNK_SIZE);
+    const isLastChunk = i + CHUNK_SIZE >= uniqueSelected.length;
+    const wb = writeBatch(db);
+
+    for (const acc of chunk) {
+      const prevStatus = normalizeBamelcoStatus(acc.bamelcoStatus) || 'PENDING';
+      if (prevStatus !== 'COMPLETED') {
+        const accRef = doc(db, 'outlet_accounts', acc.id);
+        wb.update(accRef, {
+          bamelcoStatus: 'COMPLETED',
+          bamelcoCompletedDate: reportDateIso,
+          bamelcoCompletedAt: serverTimestamp(),
+          bamelcoStatusUpdatedAt: serverTimestamp(),
+          bamelcoUpdatedBy: params.createdBy,
+          updatedAt: serverTimestamp(),
+        });
+
+        const histRef = doc(collection(db, 'bamelco_status_history'));
+        wb.set(histRef, {
+          id: histRef.id,
+          account_id: acc.id,
+          accountNo: acc.accountNo,
+          accountName: acc.accountName,
+          productName: acc.productName,
+          category: acc.category,
+          previous_status: prevStatus,
+          new_status: 'COMPLETED',
+          update_method: 'Bulk',
+          batch_id: batchId,
+          note: `BAMELCO Report generated (${batchId})`,
+          updated_date: reportDateIso,
+          updated_time: timeStr,
+          updated_at: serverTimestamp(),
+          updated_by: params.createdBy,
+        });
+      }
+    }
+
+    // Write the batch record in the final chunk so no incomplete batch is created if earlier chunks fail
+    if (isLastChunk) {
+      wb.set(doc(db, 'bamelco_report_batches', batchId), payload);
+    }
+
+    await wb.commit();
+  }
+
+  return {
+    ...payload,
+    created_at: now,
+  };
+}
+
+export async function fetchRecentReportBatches(): Promise<BamelcoReportBatchRecord[]> {
+  const snap = await getDocs(collection(db, 'bamelco_report_batches'));
+  const list: BamelcoReportBatchRecord[] = snap.docs.map((d) => {
+    const data = d.data() as any;
+    return {
+      id: d.id,
+      report_date: String(data.report_date || ''),
+      report_date_bn: String(data.report_date_bn || ''),
+      outlet_name: String(data.outlet_name || FIXED_OUTLET_NAME_BN),
+      link_branch: String(data.link_branch || ''),
+      instruction_text: String(data.instruction_text || ''),
+      total_pending: Number(data.total_pending || 0),
+      total_selected: Number(data.total_selected || 0),
+      total_retained: Number(data.total_retained || 0),
+      selected_account_nos: Array.isArray(data.selected_account_nos)
+        ? data.selected_account_nos.map(String)
+        : [],
+      selected_account_ids: Array.isArray(data.selected_account_ids)
+        ? data.selected_account_ids.map(String)
+        : [],
+      summary_rows: Array.isArray(data.summary_rows) ? data.summary_rows : undefined,
+      summary_totals: data.summary_totals || {
+        totalOpened: 0,
+        sentToBranch: 0,
+        retainedInOutlet: 0,
+      },
+      created_by: String(data.created_by || 'Unknown'),
+      created_at: data.created_at,
+    };
+  });
+
+  return list.sort((a, b) => {
+    const ta = a.created_at?.toMillis ? a.created_at.toMillis() : new Date(a.created_at || 0).getTime();
+    const tb = b.created_at?.toMillis ? b.created_at.toMillis() : new Date(b.created_at || 0).getTime();
+    return tb - ta;
+  });
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const THIN_BLACK_BORDER = {
+  top: { style: 'thin' as const, color: { argb: 'FF0F172A' } },
+  left: { style: 'thin' as const, color: { argb: 'FF0F172A' } },
+  bottom: { style: 'thin' as const, color: { argb: 'FF0F172A' } },
+  right: { style: 'thin' as const, color: { argb: 'FF0F172A' } },
+};
+
+/**
+ * Export Report 01 (`শাখা বামেলকো`) as a formatted Excel (.xlsx) workbook using Solaiman Lipi font.
+ */
+export async function exportSummaryReportExcel(params: {
+  reportDateBn: string;
+  linkBranch: string;
+  instructionText: string;
+  rows: SummaryReportRow[];
+  totals: {
+    totalOpened: number;
+    sentToBranch: number;
+    retainedInOutlet: number;
+  };
+  batchId?: string;
+}) {
+  const ExcelJSModule = await import('exceljs');
+  const ExcelJS = ExcelJSModule.default || ExcelJSModule;
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'SPS Bazar Outlet';
+  wb.created = new Date();
+
+  const ws = wb.addWorksheet('শাখা বামেলকো', {
+    pageSetup: {
+      paperSize: 9, // A4
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 1,
+      margins: { left: 0.5, right: 0.5, top: 0.5, bottom: 0.5, header: 0.25, footer: 0.25 },
+    },
+  });
+
+  ws.columns = [
+    { width: 22 }, // হিসাবের নাম
+    { width: 17 }, // এযাবত কাল হিসাব খোলার সংখ্যা
+    { width: 17 }, // লিংক শাখায় প্রেরিত হিসাব সংখ্যা
+    { width: 17 }, // আউটলেটে বিদ্যমান হিসাব সংখ্যা
+    { width: 20 }, // BAMLCO স্বাক্ষরিত
+    { width: 20 }, // BAMLCO স্বাক্ষর বিহীন
+    { width: 19 }, // শাখা ব্যবস্থাপক স্বাক্ষরিত
+    { width: 19 }, // শাখা ব্যবস্থাপক স্বাক্ষর বিহীন
+  ];
+
+  // Row 1: Title
+  ws.mergeCells('A1:H1');
+  const titleCell = ws.getCell('A1');
+  titleCell.value = REPORT_01_TITLE;
+  titleCell.font = { name: 'SolaimanLipi', size: 18, bold: true, color: { argb: 'FF0F172A' } };
+  titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  ws.getRow(1).height = 32;
+
+  // Row 2: Date
+  ws.mergeCells('A2:H2');
+  const dateCell = ws.getCell('A2');
+  dateCell.value = `তারিখঃ ${params.reportDateBn}`;
+  dateCell.font = { name: 'SolaimanLipi', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  dateCell.alignment = { horizontal: 'right', vertical: 'middle' };
+  ws.getRow(2).height = 22;
+
+  let curRow = 3;
+  if (params.instructionText.trim()) {
+    ws.mergeCells(`A${curRow}:H${curRow}`);
+    const instCell = ws.getCell(`A${curRow}`);
+    instCell.value = params.instructionText.trim();
+    instCell.font = { name: 'SolaimanLipi', size: 11, color: { argb: 'FF0F172A' } };
+    instCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+    ws.getRow(curRow).height = Math.max(36, Math.ceil(params.instructionText.length / 95) * 18);
+    curRow += 1;
+  }
+
+  // Outlet name
+  ws.mergeCells(`A${curRow}:H${curRow}`);
+  const outletCell = ws.getCell(`A${curRow}`);
+  outletCell.value = `আউটলেটের নামঃ ${FIXED_OUTLET_NAME_BN}`;
+  outletCell.font = { name: 'SolaimanLipi', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  outletCell.alignment = { horizontal: 'left', vertical: 'middle' };
+  ws.getRow(curRow).height = 22;
+  curRow += 1;
+
+  // Link Branch
+  ws.mergeCells(`A${curRow}:H${curRow}`);
+  const branchCell = ws.getCell(`A${curRow}`);
+  branchCell.value = `লিংক শাখাঃ ${params.linkBranch || ''}`;
+  branchCell.font = { name: 'SolaimanLipi', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  branchCell.alignment = { horizontal: 'left', vertical: 'middle' };
+  ws.getRow(curRow).height = 22;
+  curRow += 1;
+
+  // Blank spacer
+  ws.getRow(curRow).height = 10;
+  curRow += 1;
+
+  const headers = [
+    'হিসাবের নাম',
+    'এযাবত কাল হিসাব খোলার সংখ্যা',
+    'লিংক শাখায় প্রেরিত হিসাব সংখ্যা',
+    'আউটলেটে বিদ্যমান হিসাব সংখ্যা',
+    'BAMLCO কর্তৃক স্বাক্ষরিত ফরম সংখ্যা (লিংক শাখায় পাঠানো ফর্মে)',
+    'BAMLCO কর্তৃক স্বাক্ষর বিহীন ফরম সংখ্যা (লিংক শাখায় পাঠানো ফর্মে)',
+    'শাখা ব্যবস্থাপক কর্তৃক স্বাক্ষরিত ফরম সংখ্যা',
+    'শাখা ব্যবস্থাপক কর্তৃক স্বাক্ষর বিহীন ফরম সংখ্যা',
+  ];
+
+  const headerRow = ws.getRow(curRow);
+  headers.forEach((h, idx) => {
+    const cell = headerRow.getCell(idx + 1);
+    cell.value = h;
+    cell.font = { name: 'SolaimanLipi', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    cell.border = THIN_BLACK_BORDER;
+  });
+  headerRow.height = 58;
+  curRow += 1;
+
+  params.rows.forEach((r) => {
+    const row = ws.getRow(curRow);
+    const values: (string | number)[] = [
+      r.label,
+      r.totalOpened,
+      r.sentToBranch,
+      r.retainedInOutlet,
+      '',
+      '',
+      '',
+      '',
+    ];
+    values.forEach((val, idx) => {
+      const cell = row.getCell(idx + 1);
+      cell.value = val;
+      cell.font = {
+        name: 'SolaimanLipi',
+        size: 11,
+        bold: idx === 0,
+        color: { argb: 'FF0F172A' },
+      };
+      cell.alignment = {
+        horizontal: idx === 0 ? 'left' : 'center',
+        vertical: 'middle',
+      };
+      cell.border = THIN_BLACK_BORDER;
+    });
+    row.height = 24;
+    curRow += 1;
+  });
+
+  const totalRow = ws.getRow(curRow);
+  const totalVals: (string | number)[] = [
+    'মোট',
+    params.totals.totalOpened,
+    params.totals.sentToBranch,
+    params.totals.retainedInOutlet,
+    '',
+    '',
+    '',
+    '',
+  ];
+  totalVals.forEach((val, idx) => {
+    const cell = totalRow.getCell(idx + 1);
+    cell.value = val;
+    cell.font = { name: 'SolaimanLipi', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+    cell.alignment = {
+      horizontal: idx === 0 ? 'left' : 'center',
+      vertical: 'middle',
+    };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+    cell.border = THIN_BLACK_BORDER;
+  });
+  totalRow.height = 26;
+
+  if (params.batchId) {
+    curRow += 2;
+    ws.mergeCells(`A${curRow}:H${curRow}`);
+    const refCell = ws.getCell(`A${curRow}`);
+    refCell.value = `Batch ID: ${params.batchId}`;
+    refCell.font = { name: 'SolaimanLipi', size: 9, color: { argb: 'FF64748B' } };
+    refCell.alignment = { horizontal: 'right', vertical: 'middle' };
+  }
+
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  triggerBlobDownload(blob, `Shakha-BAMELCO-Summary-${getLocalDateString()}.xlsx`);
+}
+
+/**
+ * Export Report 02 (`শাখায় পাঠানো ফরমের বিস্তারিত তালিকা`) as a formatted Excel (.xlsx) workbook.
+ */
+export async function exportDetailedReportExcel(params: {
+  reportDateBn: string;
+  linkBranch: string;
+  selectedAccounts: ReportAccountItem[];
+  batchId?: string;
+}) {
+  const ExcelJSModule = await import('exceljs');
+  const ExcelJS = ExcelJSModule.default || ExcelJSModule;
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'SPS Bazar Outlet';
+  wb.created = new Date();
+
+  const ws = wb.addWorksheet('বিস্তারিত তালিকা', {
+    pageSetup: {
+      paperSize: 9, // A4
+      orientation: 'portrait',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+      margins: { left: 0.5, right: 0.5, top: 0.5, bottom: 0.5, header: 0.25, footer: 0.25 },
+    },
+  });
+
+  ws.columns = [
+    { width: 11 }, // ক্রমিক নং
+    { width: 15 }, // ক্রমিক নং (সফটওয়্যার)
+    { width: 22 }, // হিসাব নম্বর
+    { width: 32 }, // গ্রাহকের নাম
+    { width: 20 }, // হিসাবের ধরন
+  ];
+
+  // Row 1: Bank Name
+  ws.mergeCells('A1:E1');
+  const bankCell = ws.getCell('A1');
+  bankCell.value = FIXED_BANK_NAME_BN;
+  bankCell.font = { name: 'SolaimanLipi', size: 15, bold: true, color: { argb: 'FF0F172A' } };
+  bankCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  ws.getRow(1).height = 24;
+
+  // Row 2: Outlet Name
+  ws.mergeCells('A2:E2');
+  const outletHeaderCell = ws.getCell('A2');
+  outletHeaderCell.value = FIXED_OUTLET_NAME_BN;
+  outletHeaderCell.font = { name: 'SolaimanLipi', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  outletHeaderCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  ws.getRow(2).height = 20;
+
+  // Row 3: Date (right aligned, dot format)
+  ws.mergeCells('A3:E3');
+  const dateCell = ws.getCell('A3');
+  dateCell.value = `তারিখঃ ${params.reportDateBn}`;
+  dateCell.font = { name: 'SolaimanLipi', size: 11, color: { argb: 'FF0F172A' } };
+  dateCell.alignment = { horizontal: 'right', vertical: 'middle' };
+  ws.getRow(3).height = 18;
+
+  // Row 4-6: Left-aligned recipient & subject block (exact PDF text)
+  ws.mergeCells('A4:E4');
+  const mgrCell = ws.getCell('A4');
+  mgrCell.value = REPORT_02_MANAGER_LINE;
+  mgrCell.font = { name: 'SolaimanLipi', size: 10.5, color: { argb: 'FF0F172A' } };
+  mgrCell.alignment = { horizontal: 'left', vertical: 'middle' };
+  ws.getRow(4).height = 17;
+
+  ws.mergeCells('A5:E5');
+  const outLineCell = ws.getCell('A5');
+  outLineCell.value = FIXED_OUTLET_NAME_BN;
+  outLineCell.font = { name: 'SolaimanLipi', size: 10.5, color: { argb: 'FF0F172A' } };
+  outLineCell.alignment = { horizontal: 'left', vertical: 'middle' };
+  ws.getRow(5).height = 17;
+
+  ws.mergeCells('A6:E6');
+  const subjCell = ws.getCell('A6');
+  subjCell.value = REPORT_02_SUBJECT_LINE;
+  subjCell.font = { name: 'SolaimanLipi', size: 10.5, color: { argb: 'FF0F172A' } };
+  subjCell.alignment = { horizontal: 'left', vertical: 'middle' };
+  ws.getRow(6).height = 18;
+
+  // Blank spacer before table
+  ws.getRow(7).height = 8;
+
+  let curRow = 8;
+
+  // Table Headers (exact PDF header with simplified 'হিসাবের ধরন')
+  const headers = [
+    'ক্রমিক নং',
+    'ক্রমিক নং\n(সফটওয়্যার)',
+    'হিসাব নম্বর',
+    'গ্রাহকের নাম',
+    REPORT_02_TYPE_HEADER,
+  ];
+
+  const headerRow = ws.getRow(curRow);
+  headers.forEach((h, idx) => {
+    const cell = headerRow.getCell(idx + 1);
+    cell.value = h;
+    cell.font = { name: 'SolaimanLipi', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = THIN_BLACK_BORDER;
+  });
+  headerRow.height = 36;
+  curRow += 1;
+
+  // Continuous rows — NO gaps between Deposit/ITD/MTDR
+  params.selectedAccounts.forEach((acc, idx) => {
+    const row = ws.getRow(curRow);
+    const vals: (string | number)[] = [
+      idx + 1,
+      acc.slNo || '',
+      acc.accountNo,
+      acc.accountName,
+      getDetailedAccountTypeLabel(acc.category, acc.productName),
+    ];
+    vals.forEach((val, cIdx) => {
+      const cell = row.getCell(cIdx + 1);
+      cell.value = val;
+      if (cIdx === 2) cell.numFmt = '@';
+      cell.font = {
+        name: 'SolaimanLipi',
+        size: 11,
+        color: { argb: 'FF0F172A' },
+      };
+      cell.alignment = {
+        horizontal: cIdx === 3 ? 'left' : 'center',
+        vertical: 'middle',
+        wrapText: cIdx === 3,
+      };
+      cell.border = THIN_BLACK_BORDER;
+    });
+    row.height = 20;
+    curRow += 1;
+  });
+
+  // Footer statement verbatim
+  curRow += 2;
+  ws.mergeCells(`A${curRow}:E${curRow}`);
+  const footCell = ws.getCell(`A${curRow}`);
+  footCell.value = REPORT_02_FOOTER_LINE;
+  footCell.font = { name: 'SolaimanLipi', size: 10.5, color: { argb: 'FF0F172A' } };
+  footCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  ws.getRow(curRow).height = 22;
+
+  // 4 signatures in ONE horizontal row (exact left-to-right order from PDF, no top line)
+  curRow += 4;
+  const sigPositions = [
+    { cols: 'A', idx: 0 },
+    { cols: 'B', idx: 1 },
+    { cols: 'C', idx: 2 },
+    { cols: 'D', idx: 3 },
+  ];
+  sigPositions.forEach(({ cols, idx }) => {
+    const c = ws.getCell(`${cols}${curRow}`);
+    c.value = REPORT_02_SIGNATURES[idx];
+    c.font = { name: 'SolaimanLipi', size: 10, color: { argb: 'FF0F172A' } };
+    c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+  });
+  ws.getRow(curRow).height = 24;
+
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  triggerBlobDownload(blob, `BAMELCO-Detailed-List-${getLocalDateString()}.xlsx`);
+}
+
+let cachedSolaimanFontCss: string | null = null;
+
+/**
+ * Load same-origin local SolaimanLipi woff2 fonts (400 & 700) as inline base64 data URIs
+ * so html-to-image renders authentic SolaimanLipi Bangla glyphs with zero CORS errors.
+ */
+async function getSafeBengaliFontEmbedCss(): Promise<string> {
+  if (cachedSolaimanFontCss !== null) return cachedSolaimanFontCss;
+  const loadDataUrl = async (path: string): Promise<string> => {
+    const res = await fetch(path);
+    if (!res.ok) return '';
+    const blob = await res.blob();
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  };
+  try {
+    const [normalUrl, boldUrl] = await Promise.all([
+      loadDataUrl('/fonts/solaimanlipi-normal.woff2'),
+      loadDataUrl('/fonts/solaimanlipi-bold.woff2'),
+    ]);
+    const parts: string[] = [];
+    if (normalUrl) {
+      parts.push(
+        `@font-face{font-family:'SolaimanLipi';src:url('${normalUrl}') format('woff2');font-weight:400;font-style:normal;}`
+      );
+    }
+    if (boldUrl) {
+      parts.push(
+        `@font-face{font-family:'SolaimanLipi';src:url('${boldUrl}') format('woff2');font-weight:700;font-style:normal;}`
+      );
+    }
+    cachedSolaimanFontCss = parts.join('\n');
+    return cachedSolaimanFontCss;
+  } catch {
+    cachedSolaimanFontCss = '';
+    return '';
+  }
+}
+
+/**
+ * Render an array of print-ready HTML page elements into a crisp multi-page PDF.
+ * Uses html-to-image so Unicode Bengali conjuncts (যুক্তবর্ণ) shape flawlessly
+ * using the browser's HarfBuzz engine (zero broken boxes or garbled glyphs).
+ */
+export async function exportReportPagesToPdf(params: {
+  pageElements: HTMLElement[];
+  orientation: 'portrait' | 'landscape';
+  fileName: string;
+}) {
+  if (params.pageElements.length === 0) return;
+
+  if (typeof document !== 'undefined' && (document as any).fonts?.ready) {
+    try {
+      await (document as any).fonts.ready;
+    } catch {
+      // Proceed even if fonts API throws
+    }
+  }
+
+  const [{ toPng }, { jsPDF }, fontEmbedCSS] = await Promise.all([
+    import('html-to-image'),
+    import('jspdf'),
+    getSafeBengaliFontEmbedCss(),
+  ]);
+
+  const pdf = new jsPDF({
+    orientation: params.orientation,
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+
+  const pageW = pdf.internal.pageSize.getWidth();
+  const pageH = pdf.internal.pageSize.getHeight();
+  const margin = 12.7; // exact 0.5 inch margin on all 4 sides
+  const maxW = pageW - margin * 2;
+  const maxH = pageH - margin * 2;
+
+  for (let i = 0; i < params.pageElements.length; i++) {
+    const el = params.pageElements[i];
+    const dataUrl = await toPng(el, {
+      backgroundColor: '#ffffff',
+      pixelRatio: 2.2,
+      cacheBust: false,
+      skipFonts: true,
+      fontEmbedCSS,
+    });
+
+    const img = new Image();
+    img.src = dataUrl;
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = (e) => reject(e);
+    });
+
+    const ratio = img.width / img.height;
+    let drawW = maxW;
+    let drawH = drawW / ratio;
+    if (drawH > maxH) {
+      drawH = maxH;
+      drawW = drawH * ratio;
+    }
+    const offsetX = (pageW - drawW) / 2;
+    const offsetY = margin;
+
+    if (i > 0) pdf.addPage();
+    pdf.addImage(dataUrl, 'PNG', offsetX, offsetY, drawW, drawH);
+  }
+
+  pdf.save(params.fileName);
+}
+
+/**
+ * Export both Report 01 (A4 Landscape) and Report 02 pages (A4 Portrait) into
+ * one crisp combined PDF file with exact per-page A4 orientation.
+ */
+export async function exportMixedOrientationPagesToPdf(params: {
+  pages: { element: HTMLElement; orientation: 'portrait' | 'landscape' }[];
+  fileName: string;
+}) {
+  if (params.pages.length === 0) return;
+
+  if (typeof document !== 'undefined' && (document as any).fonts?.ready) {
+    try {
+      await (document as any).fonts.ready;
+    } catch {
+      // Proceed even if fonts API throws
+    }
+  }
+
+  const [{ toPng }, { jsPDF }, fontEmbedCSS] = await Promise.all([
+    import('html-to-image'),
+    import('jspdf'),
+    getSafeBengaliFontEmbedCss(),
+  ]);
+
+  const firstOrientation = params.pages[0].orientation;
+  const pdf = new jsPDF({
+    orientation: firstOrientation,
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+
+  const margin = 12.7; // exact 0.5 inch margin on all 4 sides
+
+  for (let i = 0; i < params.pages.length; i++) {
+    const { element, orientation } = params.pages[i];
+    if (i > 0) {
+      pdf.addPage('a4', orientation);
+    }
+
+    const pageW = pdf.internal.pageSize.getWidth();
+    const pageH = pdf.internal.pageSize.getHeight();
+    const maxW = pageW - margin * 2;
+    const maxH = pageH - margin * 2;
+
+    const dataUrl = await toPng(element, {
+      backgroundColor: '#ffffff',
+      pixelRatio: 2.2,
+      cacheBust: false,
+      skipFonts: true,
+      fontEmbedCSS,
+    });
+
+    const img = new Image();
+    img.src = dataUrl;
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = (e) => reject(e);
+    });
+
+    const ratio = img.width / img.height;
+    let drawW = maxW;
+    let drawH = drawW / ratio;
+    if (drawH > maxH) {
+      drawH = maxH;
+      drawW = drawH * ratio;
+    }
+    const offsetX = (pageW - drawW) / 2;
+    const offsetY = margin;
+
+    pdf.addImage(dataUrl, 'PNG', offsetX, offsetY, drawW, drawH);
+  }
+
+  pdf.save(params.fileName);
+}
+
+/**
+ * Save Link Branch or default Report 01 instruction text to app_settings/config.
+ */
+export async function saveBamelcoReportSettings(updates: {
+  linkBranch?: string;
+  bamelcoReportInstruction?: string;
+}) {
+  const payload: Record<string, string> = {};
+  if (typeof updates.linkBranch === 'string') {
+    payload.linkBranch = updates.linkBranch.trim();
+  }
+  if (typeof updates.bamelcoReportInstruction === 'string') {
+    payload.bamelcoReportInstruction = updates.bamelcoReportInstruction.trim();
+  }
+  if (Object.keys(payload).length === 0) return;
+  await setDoc(doc(db, 'app_settings', 'config'), payload, { merge: true });
+}
